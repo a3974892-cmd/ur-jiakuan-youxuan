@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace URGacha
 {
-    // 自测：用账号里已有的代理，跑一遍出口探测 + 各检测网站（不创建、不删除任何代理）
+    // Self-test: runs exit probe + IP check sites against an existing proxy in the account (read-only)
     static class SelfTest
     {
         static void Main(string[] args)
