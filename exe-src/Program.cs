@@ -11,8 +11,8 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("UR家宽优选")]
-[assembly: AssemblyProduct("UR家宽优选")]
+[assembly: AssemblyTitle("UR Residential Selector")]
+[assembly: AssemblyProduct("UR Residential Selector")]
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
 
@@ -29,7 +29,7 @@ namespace URGacha
             catch (Exception e)
             {
                 Paths.LogError(e.ToString());
-                MessageBox.Show("程序出错：" + e.Message + "\n\n详细信息已写入：" + Paths.ErrorLog, "UR家宽优选", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Application error: " + e.Message + "\n\nDetails written to: " + Paths.ErrorLog, "UR Residential Selector", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -42,13 +42,13 @@ namespace URGacha
             var mtx = new Mutex(true, "Local\\URGacha_SingleInstance", out created);
             if (!created)
             {
-                // 已经开着：再打开一个窗口指向同一个实例
+                // Already running: open another window pointing to the same instance
                 try
                 {
                     var url = File.ReadAllText(Paths.InstanceFile).Trim();
                     if (OpenUi(url) == null) Process.Start(url);
                 }
-                catch { MessageBox.Show("程序已经在运行了。", "UR家宽优选"); }
+                catch { MessageBox.Show("Application is already running.", "UR Residential Selector"); }
                 return;
             }
 
@@ -63,7 +63,7 @@ namespace URGacha
             var started = DateTime.Now;
             if (Environment.GetCommandLineArgs().Contains("--no-ui"))
             {
-                // 调试用：只起服务，不开窗口；界面停止轮询 45 秒后退出
+                // Debug mode: start server only without UI; exit 45s after polling stops
                 WaitHeartbeat(srv);
                 engine.Shutdown();
                 try { File.Delete(Paths.InstanceFile); } catch { }
@@ -73,7 +73,7 @@ namespace URGacha
             if (proc != null)
             {
                 proc.WaitForExit();
-                // 秒退说明被交给了已有的 Edge 进程：改用心跳判断窗口是否还开着
+                // Immediate exit means handoff to an existing Edge process: track window liveness via heartbeat
                 if ((DateTime.Now - started).TotalSeconds < 8) WaitHeartbeat(srv);
             }
             else
@@ -109,21 +109,21 @@ namespace URGacha
             return cands.FirstOrDefault(File.Exists);
         }
 
-        // 用 Edge 的应用窗口模式打开界面（无地址栏，像独立软件）
+        // Open UI in Microsoft Edge app mode (no address bar, standalone window feel)
         static Process OpenUi(string url)
         {
             string edge = FindEdge();
             if (edge == null) return null;
-            string args = "--app=\"" + url + "\" --user-data-dir=\"" + Paths.EdgeProfile + "\" --window-size=1200,780 " +
+            string args = "--app=\"" + url + "\" --user-data-dir=\"" + Paths.EdgeProfile + "\" --window-size=1220,780 " +
                           "--no-first-run --no-default-browser-check --disable-background-timer-throttling " +
                           "--disable-renderer-backgrounding --disable-backgrounding-occluded-windows " +
-                          "--disable-features=Translate,msEdgeSidebarV2,msHubApps --lang=zh-CN";
+                          "--disable-features=Translate,msEdgeSidebarV2,msHubApps --lang=en-US";
             try { return Process.Start(new ProcessStartInfo(edge, args) { UseShellExecute = false }); }
             catch { return null; }
         }
     }
 
-    // ---------------------------------------------------------------- 本地服务（只监听 127.0.0.1，带随机密钥）
+    // ---------------------------------------------------------------- Local HTTP server (127.0.0.1 only, random API secret)
     class Server
     {
         readonly Engine eng;
@@ -161,7 +161,7 @@ namespace URGacha
                 {
                     var ns = c.GetStream();
                     ns.ReadTimeout = 20000;
-                    // 读请求头
+                    // Read request headers
                     var hdr = new MemoryStream();
                     int state = 0;
                     while (hdr.Length < 65536)
@@ -197,7 +197,7 @@ namespace URGacha
                     int q = target.IndexOf('?');
                     if (q >= 0) { path = target.Substring(0, q); query = target.Substring(q + 1); }
 
-                    // 防 DNS rebinding：Host 必须是本机
+                    // Prevent DNS rebinding: Host must be loopback
                     string host;
                     headers.TryGetValue("Host", out host);
                     if (host != "127.0.0.1:" + Port && host != "localhost:" + Port) { Send(ns, 403, "text/plain", Encoding.UTF8.GetBytes("forbidden")); return; }
@@ -205,7 +205,7 @@ namespace URGacha
                     if (path == "/" || path == "/index.html") { Send(ns, 200, "text/html; charset=utf-8", Resource("index.html")); return; }
                     if (path == "/icon.png" || path == "/favicon.ico") { Send(ns, 200, "image/png", Resource("icon.png")); return; }
                     if (path == "/font/n.woff2" || path == "/font/m.woff2") { Send(ns, 200, "font/woff2", Resource("font-" + path.Substring(6, 1) + ".woff2")); return; }
-                    // 给 Clash Party 一键导入用的配置地址：路径里带随机 ID，只在本机可访问
+                    // Local subscription URL for one-click client import: random ID, loopback only
                     if (path.StartsWith("/sub/") && path.EndsWith(".yaml"))
                     {
                         string sid = path.Substring(5, path.Length - 10);
@@ -214,9 +214,9 @@ namespace URGacha
                         var item = cid == null ? null : eng.Store.Find(cid);
                         if (item == null) { Send(ns, 404, "text/plain", Encoding.UTF8.GetBytes("not found")); return; }
                         string ua; headers.TryGetValue("User-Agent", out ua);
-                        eng.Log("ok", "客户端已下载配置「UR家宽-" + Doc.SafeName(item) + "」" + (string.IsNullOrEmpty(ua) ? "" : "（" + (ua.Length > 60 ? ua.Substring(0, 60) : ua) + "）"));
+                        eng.Log("ok", "Client downloaded config \"UR-Residential-" + Doc.SafeName(item) + "\"" + (string.IsNullOrEmpty(ua) ? "" : " (" + (ua.Length > 60 ? ua.Substring(0, 60) : ua) + ")"));
                         Send(ns, 200, "text/yaml; charset=utf-8", Encoding.UTF8.GetBytes(Doc.Yaml(new[] { item })),
-                             "Content-Disposition: attachment; filename*=UTF-8''" + Uri.EscapeDataString("UR家宽-" + Doc.SafeName(item)) + "\r\n");
+                             "Content-Disposition: attachment; filename*=UTF-8''" + Uri.EscapeDataString("UR-Residential-" + Doc.SafeName(item)) + "\r\n");
                         return;
                     }
                     if (path.StartsWith("/api/"))
@@ -248,7 +248,7 @@ namespace URGacha
             }
         }
 
-        readonly Dictionary<string, string> subs = new Dictionary<string, string>();   // 导入地址 ID → client_id
+        readonly Dictionary<string, string> subs = new Dictionary<string, string>();   // Import URL ID -> client_id
 
         static bool ProtocolRegistered(string proto)
         {
@@ -302,9 +302,9 @@ namespace URGacha
 
                 case "/api/login/code":
                     {
-                        // 用授权码添加一个账号（可以添加多个，并行筛选）
+                        // Add an account via auth code (multiple accounts supported for parallel screening)
                         string code = J.S(b, "code").Trim();
-                        if (code.Length == 0) throw new Exception("先粘贴授权码");
+                        if (code.Length == 0) throw new Exception("Please paste an auth code first");
                         var api = new UrApi();
                         string jwt = api.CodeLogin(code);
                         string key = api.CreateKey(jwt);
@@ -315,9 +315,9 @@ namespace URGacha
                 case "/api/login/key":
                     {
                         string key = J.S(b, "key").Trim();
-                        if (key.Length == 0) throw new Exception("先粘贴 API Key");
+                        if (key.Length == 0) throw new Exception("Please paste an API Key first");
                         try { eng.AddAccount(key); }
-                        catch (Exception ex) { throw new Exception("这个 API Key 用不了，检查一下有没有复制完整（" + ex.Message + "）"); }
+                        catch (Exception ex) { throw new Exception("This API Key is invalid; check that it was copied completely (" + ex.Message + ")"); }
                         return eng.RefreshAccount();
                     }
 
@@ -344,11 +344,11 @@ namespace URGacha
 
                 case "/api/start":
                     {
-                        if (!eng.LoggedIn) throw new Exception("先完成账号授权");
+                        if (!eng.LoggedIn) throw new Exception("Please authorize an account first");
                         eng.St.LastConfig = b;
                         eng.St.Save();
                         var cfg = RunConfig.From(b, eng.St);
-                        if (cfg.LocationId.Length == 0) throw new Exception("先选国家/地区");
+                        if (cfg.LocationId.Length == 0) throw new Exception("Please select a country / region first");
                         eng.Start(cfg);
                         return J.D("ok", true);
                     }
@@ -378,7 +378,7 @@ namespace URGacha
                 case "/api/proxy/repin":
                     {
                         string pid = J.S(b, "providerId").Trim();
-                        if (pid.Length < 10) throw new Exception("提供商ID 不对");
+                        if (pid.Length < 10) throw new Exception("Invalid Provider ID");
                         var cfg = new RunConfig { Country = "", ConfirmSec = 0, ProbeTimeoutMs = Math.Max(8, eng.St.ProbeTimeoutSec) * 1000 };
                         eng.Repin(pid, cfg);
                         return J.D("ok", true);
@@ -387,7 +387,7 @@ namespace URGacha
                 case "/api/proxy/detail":
                     {
                         var p = eng.Store.Find(J.S(b, "clientId"));
-                        if (p == null) throw new Exception("本地没有这个代理的记录，先点一次「检测」");
+                        if (p == null) throw new Exception("No local record for this proxy yet; click 'Check Exit' first");
                         return eng.KnownDict(p);
                     }
 
@@ -398,7 +398,7 @@ namespace URGacha
                     if (J.G(b, "confirmSec") != null) eng.St.ConfirmSec = Math.Max(0, (int)J.N(b, "confirmSec"));
                     Web.LocalProxy = eng.St.LocalProxy;
                     eng.St.Save();
-                    eng.Log("info", "设置已保存" + (eng.St.LocalProxy.Length > 0 ? "，接口和测试都走本地梯子 " + eng.St.LocalProxy : "，直连"));
+                    eng.Log("info", "Settings saved" + (eng.St.LocalProxy.Length > 0 ? "; routing API & probes via local proxy " + eng.St.LocalProxy : "; using direct connection"));
                     return eng.St.ToDict();
 
                 case "/api/openfolder":
@@ -418,9 +418,9 @@ namespace URGacha
 
                 case "/api/sublink":
                     {
-                        // 通用兜底：给一个本地订阅地址，粘贴到任意客户端的「订阅网址」里导入
+                        // Universal fallback: local subscription URL to paste into any client's subscription box
                         var p = eng.Store.Find(J.S(b, "clientId"));
-                        if (p == null) throw new Exception("找不到这个结果");
+                        if (p == null) throw new Exception("Result not found");
                         var rb = new byte[12];
                         using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(rb);
                         string sid = BitConverter.ToString(rb).Replace("-", "").ToLowerInvariant();
@@ -430,15 +430,15 @@ namespace URGacha
 
                 case "/api/import":
                     {
-                        // 一键导入到本机客户端：生成一个本地配置地址，用各客户端的 URL Scheme 唤起导入
+                        // One-click import to local client via URL scheme
                         var p = eng.Store.Find(J.S(b, "clientId"));
-                        if (p == null) throw new Exception("找不到这个结果");
+                        if (p == null) throw new Exception("Result not found");
                         string client = J.S(b, "client");
                         var rb = new byte[12];
                         using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(rb);
                         string sid = BitConverter.ToString(rb).Replace("-", "").ToLowerInvariant();
                         lock (subs) subs[sid] = p.ClientId;
-                        string name = "UR家宽-" + Doc.SafeName(p);
+                        string name = "UR-Residential-" + Doc.SafeName(p);
                         string u = Uri.EscapeDataString("http://127.0.0.1:" + Port + "/sub/" + sid + ".yaml");
                         string n = Uri.EscapeDataString(name);
                         string scheme, title;
@@ -450,27 +450,27 @@ namespace URGacha
                             case "cfw": scheme = "clash://install-config?url=" + u + "&name=" + n; title = "Clash for Windows"; break;
                             case "hiddify": scheme = "hiddify://import/" + Uri.UnescapeDataString(u) + "#" + n; title = "Hiddify"; break;
                             case "karing": scheme = "karing://install-config?url=" + u + "&name=" + n; title = "Karing"; break;
-                            default: throw new Exception("不支持的客户端：" + client);
+                            default: throw new Exception("Unsupported client: " + client);
                         }
-                        // 未注册的协议 Windows 不会报错，而是弹「选择打开方式」，所以先查注册表
+                        // Check registry first because Windows pops up "Choose an app" for unregistered protocols
                         string proto = scheme.Substring(0, scheme.IndexOf(':'));
                         if (!ProtocolRegistered(proto))
-                            throw new Exception("没有检测到 " + title + "（" + proto + ":// 导入协议未注册）。请先安装并打开过一次 " + title + "，或改用「复制后粘贴」的方式");
+                            throw new Exception(title + " was not detected (" + proto + ":// protocol is not registered). Install and open " + title + " once, or use 'Copy Subscription URL' instead.");
                         try { Process.Start(scheme); }
-                        catch (Exception ex) { throw new Exception("唤起 " + title + " 失败：" + ex.Message); }
-                        eng.Log("ok", "已发送到 " + title + "：几秒内日志出现「客户端已下载配置」即导入成功，到它的订阅/配置列表里切换到「" + name + "」");
-                        eng.Log("dim", "如果没出现：客户端可能以管理员身份运行（开了虚拟网卡/TUN），收不到普通程序发来的导入请求。改用「一键导入 → 复制订阅链接」，粘贴到客户端的订阅网址里导入");
+                        catch (Exception ex) { throw new Exception("Failed to launch " + title + ": " + ex.Message); }
+                        eng.Log("ok", "Sent to " + title + ": wait for 'Client downloaded config' in the log, then select \"" + name + "\" in your client's profiles");
+                        eng.Log("dim", "If nothing happens: your client may be running as Administrator (TUN mode) and blocking standard-user URL launches. Use 'Import -> Copy Subscription URL' and paste it into your client instead.");
                         return J.D("ok", true, "client", title, "name", name);
                     }
 
                 case "/api/doc":
                     {
                         var p = eng.Store.Find(J.S(b, "clientId"));
-                        if (p == null) throw new Exception("找不到这个结果");
+                        if (p == null) throw new Exception("Result not found");
                         return J.D("text", Doc.FullText(p));
                     }
             }
-            throw new Exception("未知接口 " + path);
+            throw new Exception("Unknown API endpoint " + path);
         }
     }
 }

@@ -1,22 +1,22 @@
 ﻿#requires -Version 5.1
 <#
-  URnetwork 免费住宅 IP 自动抽卡脚本
+  URnetwork Free Residential IP Screening Script
   ------------------------------------------------------------
-  双击同目录的 ur-gacha.bat 进入菜单；或命令行带参数运行：
+  Double-click ur-gacha.bat for the interactive menu, or run with CLI flags:
 
-    首次设置（拿长期 API Key）:   .\ur-gacha.ps1 -Setup
-    查看各国池子大小:              .\ur-gacha.ps1 -ListLocations
-    平抽美国，要 1 个合格的:       .\ur-gacha.ps1 -Country US
-    固定模式，只要 AT&T/Comcast:   .\ur-gacha.ps1 -Mode pin -Country US -IspFilter "AT&T|Comcast"
-    固定模式，只试德州提供商:      .\ur-gacha.ps1 -Mode pin -Country US -ProviderFilter "Texas"
-    走本地梯子(Clash 混合端口):    .\ur-gacha.ps1 -Country JP -LocalProxy 127.0.0.1:7890
-    手动删代理:                    .\ur-gacha.ps1 -Remove <client_id>[,<client_id>...]
+    First-time setup (get long-term API Key):   .\ur-gacha.ps1 -Setup
+    List country pool sizes:                    .\ur-gacha.ps1 -ListLocations
+    Random mode (US, want 1 match):             .\ur-gacha.ps1 -Country US
+    Pinned mode (AT&T / Comcast only):          .\ur-gacha.ps1 -Mode pin -Country US -IspFilter "AT&T|Comcast"
+    Pinned mode (Texas providers only):         .\ur-gacha.ps1 -Mode pin -Country US -ProviderFilter "Texas"
+    Use local proxy (e.g. Clash mixed port):    .\ur-gacha.ps1 -Country JP -LocalProxy 127.0.0.1:7890
+    Remove proxy manually:                      .\ur-gacha.ps1 -Remove <client_id>[,<client_id>...]
 
-  流程：建代理 -> 测 3 次出口 -> ip-api 筛机房 -> Scamalytics 查欺诈分/黑名单
-        -> 固定模式：初筛过关后原地隔 30 秒确认一次，IP 不变直接算合格
-           平抽模式：初筛过关的占着槽位，10 分钟后复测（出口会轮换）
-        -> 不合格的自动删除腾槽位，循环直到凑够数量或抽满上限
-  中途 Ctrl+C：还没确认合格的代理会被自动删掉，已合格的保留。
+  Flow: Create proxy -> Probe exit 3x -> ip-api datacenter filter -> Scamalytics fraud/blacklist check
+        -> Pinned mode: re-verify in place after 30s; unchanged IP qualifies immediately
+           Random mode: hold slot and recheck after 10 min (exit IPs may rotate)
+        -> Rejected proxies are deleted automatically until target count or MaxDraws is reached.
+  Pressing Ctrl+C cleans up unconfirmed proxies while keeping qualified ones.
 #>
 [CmdletBinding()]
 param(
@@ -32,8 +32,8 @@ param(
     [int]$Slots = 5,
     [int]$MaxDraws = 100,
     [int]$MaxFraud = 10,
-    [double]$RecheckMinutes = -1,   # 复测间隔（分钟）。不填：固定模式 30 秒原地确认，平抽模式 10 分钟
-    [int]$RecheckSeconds = -1,      # 同上，按秒指定，优先级更高
+    [double]$RecheckMinutes = -1,   # Recheck interval (minutes). Default: 30s in pin mode, 10m in random mode
+    [int]$RecheckSeconds = -1,      # Same as above in seconds (takes priority)
     [string]$IspFilter = '',
     [string]$ProviderFilter = '',
     [string]$PreferRegion = '',
@@ -52,17 +52,17 @@ $ApiBase = 'https://api.bringyour.com'
 $KeyDir = Join-Path $env:USERPROFILE '.ur-gacha'
 $KeyFile = Join-Path $KeyDir 'api_key.txt'
 if (-not $OutDir) { $OutDir = $PSScriptRoot }
-$LedgerFile = Join-Path $OutDir 'UR抽卡账本.csv'
-$ProviderCacheFile = Join-Path $OutDir 'UR提供商缓存.csv'
+$LedgerFile = Join-Path $OutDir 'UR_Screening_Ledger.csv'
+$ProviderCacheFile = Join-Path $OutDir 'UR_Provider_Cache.csv'
 $UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
 
-# 机房特征（运营商/组织/AS 名里出现就淘汰）
+# Datacenter keywords (rejected if found in ISP/Org/AS)
 $DcPattern = 'amazon|\baws\b|google llc|google cloud|microsoft|azure|oracle|digitalocean|vultr|choopa|linode|akamai|\bovh|hetzner|gocodeit|3xk|atlas|hostpapa|leaseweb|contabo|alibaba|tencent|m247|datacamp|cdn77|psychz|quadranet|colocrossing|hostinger|cloudflare|zenlayer|ucloud|hostwinds|interserver|hosting|data ?cent(er|re)|\bcolo\b|colocation|\bvps\b|dedicated|cloud'
 $KnownDcIps = @('23.246.184.30', '23.246.184.33')
-# Scamalytics 里这几项是黑名单，任何一项 Yes 直接淘汰
+# Scamalytics blacklists: any Yes hit rejects the IP
 $BlacklistNames = 'Firehol|IP2ProxyLite|IPsum|Spamhaus|X4Bnet'
 
-# ---------------------------------------------------------------- 工具函数
+# ---------------------------------------------------------------- Helpers
 
 function Say([string]$Msg, [string]$Color = 'Gray') {
     Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Msg) -ForegroundColor $Color
@@ -82,14 +82,14 @@ function Invoke-Ur([string]$Method, [string]$Path, $Body = $null, [string]$Token
         catch {
             $detail = $_.ErrorDetails.Message
             if (-not $detail) { $detail = $_.Exception.Message }
-            # 连接被服务器断开这类网络抖动：马上重试，最多 3 次
+            # Retry transient network drops up to 3 times
             if (-not $_.ErrorDetails.Message -and $try -lt 3) { Start-Sleep -Seconds 2; continue }
-            throw "接口 $Path 调用失败：$detail"
+            throw "API $Path call failed: $detail"
         }
     }
 }
 
-# 免费版每分钟最多建 N 个代理：自己记账，满了提前等，不去撞墙
+# Free plan creation rate limit: track timestamps and wait proactively
 $script:CreateTimes = New-Object System.Collections.ArrayList
 $script:CreatePerMin = 5
 function Wait-CreateQuota {
@@ -99,14 +99,14 @@ function Wait-CreateQuota {
         $oldest = ($script:CreateTimes | Sort-Object | Select-Object -First 1)
         $wait = [int][math]::Ceiling(61 - ($now - $oldest).TotalSeconds)
         if ($wait -gt 0) {
-            Say "免费版每分钟最多建 $($script:CreatePerMin) 个代理，等 $wait 秒..." DarkGray
+            Say "Rate limit ($($script:CreatePerMin) proxies/min), waiting ${wait}s..." DarkGray
             Start-Sleep -Seconds $wait
         }
         [void]$script:CreateTimes.Clear()
     }
 }
 
-# 提供商 ID 前 7 位 ≈ 同一个约 17 分钟窗口内注册的设备；扎堆的多半是批量挂机
+# First 7 chars of provider ID approximate a ~17-minute registration window; large clusters suggest bulk farms
 function Get-BatchKey($ClientId) { $s = "$ClientId"; if ($s.Length -ge 7) { return $s.Substring(0, 7) } return $s }
 
 function Get-Locations {
@@ -119,7 +119,7 @@ function New-UrProxy([hashtable]$ConnectId) {
     $r = Invoke-Ur POST '/network/auth-client' $body $ApiKey
     if ($r.error) { return [pscustomobject]@{ Error = $r.error } }
     $pc = $r.proxy_config_result
-    if (-not $pc) { throw "返回里没有 proxy_config_result：$($r | ConvertTo-Json -Depth 6 -Compress)" }
+    if (-not $pc) { throw "Missing proxy_config_result in response: $($r | ConvertTo-Json -Depth 6 -Compress)" }
 
     $ph = $pc.proxy_host; $port = $pc.http_proxy_port; $token = $pc.auth_token
     if ($pc.http_proxy_url) {
@@ -130,7 +130,7 @@ function New-UrProxy([hashtable]$ConnectId) {
     $cid = $r.client_id
     if (-not $cid) { $cid = $pc.client_id }
     if (-not $ph -or -not $port -or -not $token -or -not $cid) {
-        throw "返回字段不全：$($r | ConvertTo-Json -Depth 6 -Compress)"
+        throw "Incomplete fields in response: $($r | ConvertTo-Json -Depth 6 -Compress)"
     }
     return [pscustomobject]@{
         Error = $null; ClientId = "$cid"; Host = $ph; Port = [int]$port; Token = $token; HttpsPort = [int]$pc.https_proxy_port
@@ -141,10 +141,10 @@ function New-UrProxy([hashtable]$ConnectId) {
 function Remove-UrProxy([string]$ClientId) {
     try {
         $r = Invoke-Ur POST '/network/remove-client' @{ client_id = $ClientId } $ApiKey
-        if ($r.error) { Say "删除 $ClientId 失败：$($r.error.message)" Yellow; return $false }
+        if ($r.error) { Say "Failed to delete ${ClientId}: $($r.error.message)" Yellow; return $false }
         return $true
     }
-    catch { Say "删除 $ClientId 失败：$_" Yellow; return $false }
+    catch { Say "Failed to delete ${ClientId}: $_" Yellow; return $false }
 }
 
 function Get-UrProxies {
@@ -157,21 +157,21 @@ function Show-UrProxies($List) {
     foreach ($c in $List) {
         $i++
         $pc = $c.proxy_client
-        Write-Host ("  {0}. {1}:{2}  建于 {3}  client_id={4}" -f $i, $pc.proxy_host, $pc.http_proxy_port, $c.create_time, $c.client_id)
+        Write-Host ("  {0}. {1}:{2}  created {3}  client_id={4}" -f $i, $pc.proxy_host, $pc.http_proxy_port, $c.create_time, $c.client_id)
     }
 }
 
-# 账号里已有的代理会占槽位：列出来，问要不要删
+# Existing account proxies occupy slots: list them and ask whether to remove
 function Resolve-ExistingProxies {
-    try { $exist = Get-UrProxies } catch { Say "读取已有代理失败（不影响继续）：$_" Yellow; return 0 }
+    try { $exist = Get-UrProxies } catch { Say "Failed to fetch existing proxies (continuing): $_" Yellow; return 0 }
     if ($exist.Count -eq 0) { return 0 }
-    Say "账号里已有 $($exist.Count) 个代理占着槽位：" Yellow
+    Say "Account already has $($exist.Count) active proxy/proxies occupying slots:" Yellow
     Show-UrProxies $exist
-    $ans = (Read-Host '删掉这些旧代理腾出槽位？已合格、还在用的别删（y = 全删 / 回车 = 不删）').Trim()
+    $ans = (Read-Host 'Delete these old proxies to free slots? Do not delete proxies still in use (y = delete all / Enter = keep)').Trim()
     if ($ans -ne 'y') { return $exist.Count }
     $left = 0
     foreach ($c in $exist) {
-        if (Remove-UrProxy "$($c.client_id)") { Say "已删除 $($c.client_id)" Green } else { $left++ }
+        if (Remove-UrProxy "$($c.client_id)") { Say "Deleted $($c.client_id)" Green } else { $left++ }
     }
     return $left
 }
@@ -187,7 +187,7 @@ function Get-ExitIp($P) {
     return ''
 }
 
-# 连测 n 次；有失败就补测 2 次；全部成功且 IP 唯一才算 stable
+# Probe N times; retry 2 extra times on partial failure; requires 3+ identical hits for stable
 function Test-Stable($P, [int]$N = 3) {
     $ips = New-Object System.Collections.ArrayList
     for ($i = 0; $i -lt $N; $i++) {
@@ -200,7 +200,7 @@ function Test-Stable($P, [int]$N = 3) {
         $ok = @($ips | Where-Object { $_ })
     }
     $uniq = @($ok | Sort-Object -Unique)
-    $all = ($ips | ForEach-Object { if ($_) { $_ } else { '失败' } }) -join ','
+    $all = ($ips | ForEach-Object { if ($_) { $_ } else { 'FAIL' } }) -join ','
     $v = 'stable'
     if ($ok.Count -eq 0) { $v = 'dead' }
     elseif ($uniq.Count -gt 1) { $v = 'rotating' }
@@ -228,29 +228,29 @@ function Get-Scamalytics([string]$Ip) {
     return [pscustomobject]@{ Score = $score; YesFlags = $yes }
 }
 
-# 一条代理的完整初筛，返回 Pass/Reason，并把结果写回 $P
+# Full initial screening of a single proxy; returns Pass/Reason and populates $P
 function Test-Candidate($P) {
-    # 1) 首测只给一次机会，$ProbeTimeout 秒内没出 IP 就判死，不浪费时间
+    # 1) Single initial probe: treat timeout as dead node
     $first = Get-ExitIp $P
-    if (-not $first) { $P.Probe = '失败'; return @{ Pass = $false; Reason = "死节点（${ProbeTimeout}s 无响应）" } }
+    if (-not $first) { $P.Probe = 'FAIL'; return @{ Pass = $false; Reason = "Dead node (${ProbeTimeout}s timeout)" } }
     $P.Ip = $first; $P.Probe = $first
     $ip = $first
-    if ($KnownDcIps -contains $ip) { return @{ Pass = $false; Reason = '脸熟机房 IP' } }
+    if ($KnownDcIps -contains $ip) { return @{ Pass = $false; Reason = 'Known datacenter IP' } }
 
-    # 2) 先查运营商（1 秒内出结果），机房/非目标运营商当场淘汰
+    # 2) ISP / hosting / country check (fast)
     $info = Get-IpInfo $ip
-    if (-not $info -or $info.status -ne 'success') { return @{ Pass = $false; Reason = 'ip-api 查询失败' } }
+    if (-not $info -or $info.status -ne 'success') { return @{ Pass = $false; Reason = 'ip-api lookup failed' } }
     $P.Isp = "$($info.isp) | $($info.org) | $($info.as)"
     $P.Geo = "$($info.countryCode) $($info.regionName) $($info.city)"
-    if ($info.hosting) { return @{ Pass = $false; Reason = "机房 hosting=true（$($info.isp)）" } }
-    if ($P.Isp -match $DcPattern) { return @{ Pass = $false; Reason = "机房运营商（$($info.isp)）" } }
+    if ($info.hosting) { return @{ Pass = $false; Reason = "Datacenter hosting=true ($($info.isp))" } }
+    if ($P.Isp -match $DcPattern) { return @{ Pass = $false; Reason = "Datacenter ISP ($($info.isp))" } }
     if ($script:TargetCC -and $info.countryCode -ne $script:TargetCC) {
-        return @{ Pass = $false; Reason = "国家不符（$($info.countryCode)）" }
+        return @{ Pass = $false; Reason = "Country mismatch ($($info.countryCode))" }
     }
-    if ($IspFilter -and $P.Isp -notmatch $IspFilter) { return @{ Pass = $false; Reason = "不在指定运营商（$($info.isp)）" } }
+    if ($IspFilter -and $P.Isp -notmatch $IspFilter) { return @{ Pass = $false; Reason = "ISP mismatch ($($info.isp))" } }
 
-    # 3) 运营商过关了才补测 2 次确认出口不轮换
-    Say "  $ip | $($info.isp) | $($P.Geo)，运营商过关，补测稳定性..." DarkCyan
+    # 3) Run 2 extra probes to confirm exit IP does not rotate
+    Say "  $ip | $($info.isp) | $($P.Geo), ISP passed, checking stability..." DarkCyan
     $ips = New-Object System.Collections.ArrayList
     [void]$ips.Add($first)
     for ($i = 0; $i -lt 2; $i++) { Start-Sleep -Seconds 2; [void]$ips.Add((Get-ExitIp $P)) }
@@ -258,21 +258,21 @@ function Test-Candidate($P) {
         for ($i = 0; $i -lt 2; $i++) { Start-Sleep -Seconds 2; [void]$ips.Add((Get-ExitIp $P)) }
     }
     $ok = @($ips | Where-Object { $_ })
-    $P.Probe = ($ips | ForEach-Object { if ($_) { $_ } else { '失败' } }) -join ','
-    if (@($ok | Sort-Object -Unique).Count -gt 1) { return @{ Pass = $false; Reason = '出口在轮换' } }
-    if ($ok.Count -lt 3) { return @{ Pass = $false; Reason = '出口不稳定（失败太多）' } }
+    $P.Probe = ($ips | ForEach-Object { if ($_) { $_ } else { 'FAIL' } }) -join ','
+    if (@($ok | Sort-Object -Unique).Count -gt 1) { return @{ Pass = $false; Reason = 'Exit IP rotating' } }
+    if ($ok.Count -lt 3) { return @{ Pass = $false; Reason = 'Exit IP unstable (too many failures)' } }
 
-    # 4) 最后查干净度
+    # 4) Scamalytics reputation check
     if (-not $NoScamalytics) {
         $sc = Get-Scamalytics $ip
         $P.Flags = ($sc.YesFlags -join ',')
         if ($null -ne $sc.Score) {
             $P.Fraud = $sc.Score
-            if ($sc.Score -gt $MaxFraud) { return @{ Pass = $false; Reason = "欺诈分 $($sc.Score) > $MaxFraud" } }
+            if ($sc.Score -gt $MaxFraud) { return @{ Pass = $false; Reason = "Fraud score $($sc.Score) > $MaxFraud" } }
         }
-        else { $P.Fraud = '查询失败(需手动查)' }
+        else { $P.Fraud = 'Lookup failed (check manually)' }
         $bl = @($sc.YesFlags | Where-Object { $_ -match $BlacklistNames })
-        if ($bl.Count -gt 0) { return @{ Pass = $false; Reason = "上了黑名单（$($bl -join ',')）" } }
+        if ($bl.Count -gt 0) { return @{ Pass = $false; Reason = "Blacklisted ($($bl -join ','))" } }
     }
     return @{ Pass = $true; Reason = '' }
 }
@@ -280,13 +280,13 @@ function Test-Candidate($P) {
 function Write-Ledger($P, [string]$Verdict, [string]$Reason) {
     try {
         [pscustomobject][ordered]@{
-            时间 = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); 编号 = $P.Tag; 来源 = $P.Source
-            client_id = $P.ClientId; 端点 = "$($P.Host):$($P.Port)"; 出口IP = $P.Ip; 测试结果 = $P.Probe
-            运营商 = $P.Isp; 位置 = $P.Geo; 欺诈分 = $P.Fraud; Scamalytics标记Yes = $P.Flags
-            结论 = $Verdict; 原因 = $Reason
+            Time = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); Tag = $P.Tag; Source = $P.Source
+            client_id = $P.ClientId; Endpoint = "$($P.Host):$($P.Port)"; ExitIP = $P.Ip; ProbeResults = $P.Probe
+            ISP = $P.Isp; Location = $P.Geo; FraudScore = $P.Fraud; ScamalyticsYesFlags = $P.Flags
+            Verdict = $Verdict; Reason = $Reason
         } | Export-Csv -Path $LedgerFile -Append -NoTypeInformation -Encoding UTF8
     }
-    catch { Say "写账本失败：$_" Yellow }
+    catch { Say "Failed to write ledger: $_" Yellow }
 }
 
 function Save-Winners($List) {
@@ -304,12 +304,12 @@ function Save-Winners($List) {
         [void]$yaml.AppendLine('    tls: false')
     }
     [void]$yaml.AppendLine('proxy-groups:')
-    [void]$yaml.AppendLine('  - name: "UR-家宽"')
+    [void]$yaml.AppendLine('  - name: "UR-Residential"')
     [void]$yaml.AppendLine('    type: select')
     [void]$yaml.AppendLine('    proxies:')
     foreach ($w in $List) { [void]$yaml.AppendLine("      - `"$($w.Tag)`"") }
     [void]$yaml.AppendLine('rules:')
-    [void]$yaml.AppendLine('  - MATCH,UR-家宽')
+    [void]$yaml.AppendLine('  - MATCH,UR-Residential')
     $enc = New-Object System.Text.UTF8Encoding $false
     [IO.File]::WriteAllText((Join-Path $OutDir "UR_FlClash_$($script:RunId).yaml"), $yaml.ToString(), $enc)
 
@@ -319,143 +319,142 @@ function Save-Winners($List) {
     $yamlName = "UR_FlClash_$($script:RunId).yaml"
     $v2Name = "UR_v2rayN_$($script:RunId).txt"
     $detail = $List | ForEach-Object { Format-WinnerDoc $_ $yamlName $v2Name }
-    [IO.File]::WriteAllText((Join-Path $OutDir "UR_合格_$($script:RunId).txt"), (($detail -join "`r`n`r`n") -replace "(?<!`r)`n", "`r`n"), $enc)
+    [IO.File]::WriteAllText((Join-Path $OutDir "UR_Qualified_$($script:RunId).txt"), (($detail -join "`r`n`r`n") -replace "(?<!`r)`n", "`r`n"), $enc)
 }
 
-# 合格明细：成色 + 各种格式的地址 + 各客户端导入方法 + 维护说明
+# Detailed guide: IP quality + all formats + client import steps + maintenance notes
 function Format-WinnerDoc($w, [string]$YamlName, [string]$V2Name) {
     $h = $w.Host; $pt = $w.Port; $tk = $w.Token; $nm = $w.Tag; $ip = $w.Ip
     $now = (Get-Date).ToString('yyyy-MM-dd HH:mm')
     $httpsLine = ''
-    if ($w.HttpsPort) { $httpsLine = "`r`nhttps://用户名:密码@地址:HTTPS端口（TLS 加密连到代理，端口 $($w.HttpsPort)，软件支持 HTTPS 代理时可选）`r`nhttps://${tk}:x@${h}:$($w.HttpsPort)" }
+    if ($w.HttpsPort) { $httpsLine = "`r`nhttps://user:pass@host:https_port (TLS-encrypted proxy connection on port $($w.HttpsPort), optional)`r`nhttps://${tk}:x@${h}:$($w.HttpsPort)" }
 
     $doc = @"
 ================================================================
-  $nm    $ip    生成于 $now
+  $nm    $ip    Generated $now
 ================================================================
 
-【一、成色】
-出口 IP     : $ip    $($w.Geo)
-运营商      : $($w.Isp)
-欺诈分      : $($w.Fraud)    Scamalytics 标记 Yes: $($w.Flags)
-人工复核    : https://scamalytics.com/ip/$ip
+[1. IP Quality]
+Exit IP     : $ip    $($w.Geo)
+ISP         : $($w.Isp)
+Fraud Score : $($w.Fraud)    Scamalytics Yes Flags: $($w.Flags)
+Manual Check: https://scamalytics.com/ip/$ip
               https://ping0.cc/ip/$ip
 
-【二、基本参数】所有客户端都是这几样
-类型        : HTTP（明文端口，不要开 TLS）
-服务器      : $h
-端口        : $pt
-用户名      : $tk
-密码        : x（代理不校验密码，留空也行；有的软件不许空就填 x）
+[2. Basic Parameters] Used by all proxy clients
+Protocol    : HTTP (plaintext port, keep TLS disabled)
+Server      : $h
+Port        : $pt
+Username    : $tk
+Password    : x (not verified; blank works, use x if required)
 
-【三、各种格式的地址】软件要求什么格式，就复制那个格式下面的一整行
-（协议都选 HTTP；密码这里统一填 x）
+[3. Connection Formats] Copy the line matching your client
+(Protocol: HTTP; password shown as x)
 
-地址:端口:用户名:密码
+host:port:user:pass
 ${h}:${pt}:${tk}:x
 
-用户名:密码@地址:端口
+user:pass@host:port
 ${tk}:x@${h}:${pt}
 
-地址:端口（用户名、密码分开填的软件用这个）
+host:port (for apps with separate username/password fields)
 ${h}:${pt}
 
-http://用户名:密码@地址:端口
+http://user:pass@host:port
 http://${tk}:x@${h}:${pt}
 
-http://用户名@地址:端口#名称（v2rayN / v2rayNG 从剪贴板导入）
+http://user@host:port#name (v2rayN / v2rayNG clipboard import)
 http://${tk}@${h}:${pt}#$nm
 $httpsLine
 
----- 客户端配置行 ----
+---- Client Config Snippets ----
 
-Surge（加到 [Proxy] 段）
+Surge (add under [Proxy])
 $nm = http, $h, $pt, $tk, x
 
-Loon（加到 [Proxy] 段）
+Loon (add under [Proxy])
 $nm = http,$h,$pt,$tk,"x"
 
-Quantumult X（加到 [server_local] 段）
+Quantumult X (add under [server_local])
 http=${h}:${pt}, username=$tk, password=x, tag=$nm
 
-Clash / Mihomo（加到 proxies: 下面）
+Clash / Mihomo (add under proxies:)
   - {name: "$nm", type: http, server: $h, port: $pt, username: "$tk", password: "x", tls: false}
 
-sing-box（加到 outbounds 里）
+sing-box (add to outbounds)
 {"type": "http", "tag": "$nm", "server": "$h", "server_port": $pt, "username": "$tk", "password": "x"}
 
-Xray（VPS 中继，加到 outbounds 里）
+Xray (VPS relay, add to outbounds)
 {"tag": "$nm", "protocol": "http", "settings": {"servers": [{"address": "$h", "port": $pt, "users": [{"user": "$tk", "pass": "x"}]}]}}
 
-命令行测试（返回 $ip 就是通的）
+CLI Test (should return $ip)
 curl.exe -s --proxy http://${h}:${pt} --proxy-user "${tk}:x" https://api.ipify.org
 
-【四、各客户端怎么导入】
-▸ FlClash / Clash Verge Rev / Mihomo Party（电脑、安卓）
-  1. 配置 → 添加/导入 → 本地文件，选同目录的 $YamlName
-  2. 选中这个配置，代理组 "UR-家宽" 里选 $nm
-  3. 打开系统代理（或 TUN）
-  已有自己的订阅：把上面"Clash/Mihomo"那一行加到你配置的 proxies: 下面，再在策略组里引用 $nm
-  注意：tls 必须是 false，写成 true 会直接连不上
+[4. Client Import Guide]
+* FlClash / Clash Verge Rev / Mihomo Party (Desktop / Android)
+  1. Profiles -> Import -> Local file -> pick $YamlName in this folder
+  2. Activate it and select $nm in proxy group "UR-Residential"
+  3. Enable System Proxy (or TUN)
+  If using an existing subscription: add the Clash/Mihomo line under proxies: and reference $nm in a proxy group.
+  Note: tls must be false (setting true will fail to connect).
 
-▸ v2rayN（Windows）
-  复制"v2rayN 链接"那一行（或打开同目录 $V2Name）→ 服务器 → 从剪贴板导入批量URL → 选中 → 系统代理选"自动配置系统代理"
-  不认这种链接：服务器 → 添加[HTTP]服务器，照【二】手动填
+* v2rayN (Windows)
+  Copy the v2rayN link (or open $V2Name) -> Servers -> Import bulk URL from clipboard -> Select -> Enable system proxy.
+  If not recognized: Servers -> Add [HTTP] server using [2].
 
-▸ v2rayNG（安卓）
-  复制"v2rayN 链接"那一行 → 右上角 + → 从剪贴板导入 → 选中 → 点右下角连接
-  不认就右上角 + → 手动输入[HTTP]，照【二】填
+* v2rayNG (Android)
+  Copy the v2rayN link -> + -> Import config from clipboard -> Select -> Connect.
+  Or + -> Type manually [HTTP] using [2].
 
-▸ Shadowrocket 小火箭（iPhone）
-  右上角 + → 类型选 HTTP → 地址、端口、用户、密码照【二】填 → 完成 → 选中它，打开连接开关
+* Shadowrocket (iOS)
+  + -> Type HTTP -> Fill server, port, username, password from [2] -> Save -> Connect.
 
-▸ Surge / Loon / Quantumult X（iPhone、Mac）
-  把【三】里对应那一行加到配置的 [Proxy]（Surge/Loon）或 [server_local]（Quantumult X）段，再在策略组里选它
+* Surge / Loon / Quantumult X (iOS / macOS)
+  Add the matching line from [3] under [Proxy] (Surge/Loon) or [server_local] (Quantumult X) and select it in a policy group.
 
-▸ sing-box / NekoBox / Hiddify
-  手动添加 HTTP 节点照【二】填；或者把"sing-box"那段 JSON 加进 outbounds
+* sing-box / NekoBox / Hiddify
+  Add an HTTP outbound manually using [2], or add the sing-box JSON block to outbounds.
 
-▸ 面板 / 机场后台
-  协议选 HTTP，看它要求哪种格式（多数是 地址:端口:用户名:密码），从【三】复制对应那一行
+* Panels / Proxy Dashboards
+  Choose HTTP protocol and copy the matching format from [3] (usually host:port:user:pass).
 
-▸ 指纹浏览器（AdsPower / 比特浏览器 / Hubstudio 等，适合注册账号）
-  新建环境 → 代理类型选 HTTP → 有"粘贴识别"的直接粘 地址:端口:用户名:密码 那一行；
-  分开填的就照【二】填 → 点"检查代理"，显示 $ip 即可
+* Antidetect Browsers (AdsPower / BitBrowser / Hubstudio, etc.)
+  New profile -> HTTP proxy -> Paste host:port:user:pass (or fill fields from [2]) -> Check proxy -> should show $ip.
 
-▸ 只让一个浏览器走它（推荐专门用来注册）
-  Firefox → 设置 → 网络设置 → 手动配置代理 → HTTP 代理填服务器 $h、端口 $pt
-  → 勾"也将此代理用于 HTTPS" → 打开网页弹登录框：用户名填 token（就是【二】的用户名），密码填 x
+* Dedicated Browser Only
+  Firefox -> Settings -> Network Settings -> Manual proxy -> HTTP Proxy $h, Port $pt
+  -> Check "Also use this proxy for HTTPS" -> Enter username (token from [2]) and password x when prompted.
 
-▸ VPS 中继（Xray）
-  把"Xray"那段加进 outbounds，再加一条 routing 规则，把某个入站的流量指向 outboundTag "$nm"
+* VPS Relay (Xray)
+  Add the Xray JSON block to outbounds and route desired inbound traffic to outboundTag "$nm".
 
-【五、连上之后检查】
-  https://api.ipify.org      显示 $ip 就对了
-  https://browserleaks.com/ip  看 WebRTC 有没有漏出你的真实 IP（漏了就装防泄漏插件或改用 TUN）
-  浏览器语言、时区最好和 IP 所在地对上
+[5. Post-Connection Verification]
+  https://api.ipify.org        should display $ip
+  https://browserleaks.com/ip  verify WebRTC does not leak your real IP
+  Match browser language & timezone to the IP location if needed.
 
-【六、维护】
-来源        : $($w.Source)
-提供商ID    : $($w.ProviderId)
+[6. Maintenance]
+Source      : $($w.Source)
+Provider ID : $($w.ProviderId)
 client_id   : $($w.ClientId)
-  - 别删这个代理。ur.io 代理页里它显示为 "resident proxy"，右边的 × 就是删除
-  - 30 天不用会被服务端永久作废：每月至少跑一次菜单 6（检查出口）
-  - 出口变了 / 代理没了：菜单 5 删掉坏的 → 菜单 7 填上面的提供商ID 重钉；重钉后 token 会变，各客户端要换新配置
-  - IP 不是你独占的：同一户家宽别的 UR 用户也可能在用，重要操作前先看一眼欺诈分
-  - 只用来注册、登录、过验证：约 3 Mbps，账号每天 30GB
-  - token 就是钥匙：别发群、别截图外传
+  - Do not delete this proxy (shown as "resident proxy" on ur.io; the x button deletes it).
+  - Proxies idle for 30 days are permanently deactivated: run menu option 6 (Check Exit) at least once a month.
+  - If exit IP changes or proxy disappears: delete it via option 5 -> re-pin via option 7 using the Provider ID above (token changes).
+  - Exit IPs are shared with other URnetwork users; verify fraud score before sensitive operations.
+  - Best suited for signups, logins, and verification (~3 Mbps, ~30 GB/day per account).
+  - Keep your token private: do not share it publicly or in screenshots.
 "@
     return $doc
 }
 
-# ---- 提供商缓存：固定模式下出口跟着提供商走，测过的结论下次直接用
+# ---- Provider cache: reuse verdicts across pinned-mode runs
 function Get-ProviderCache {
     $map = @{}
     if (-not (Test-Path $ProviderCacheFile)) { return $map }
     try {
-        foreach ($row in (Import-Csv $ProviderCacheFile -Encoding UTF8)) { $map[$row.provider_id] = $row }  # 后写的覆盖先写的
+        foreach ($row in (Import-Csv $ProviderCacheFile -Encoding UTF8)) { $map[$row.provider_id] = $row }  # newer rows override older ones
     }
-    catch { Say "读提供商缓存失败（忽略）：$_" Yellow }
+    catch { Say "Failed to read provider cache (ignoring): $_" Yellow }
     return $map
 }
 
@@ -463,10 +462,10 @@ function Test-SkipByCache($Row) {
     if (-not $Row) { return $false }
     $age = ((Get-Date) - [datetime]$Row.time).TotalHours
     switch ($Row.kind) {
-        'bad' { return $age -lt 24 * 7 }                       # 机房/高欺诈/黑名单/国家不符：7 天内不再试
-        'isp' { return ($age -lt 24 * 7) -and $IspFilter -and ($Row.isp -notmatch $IspFilter) }  # 运营商不符：按本次的运营商要求判断
-        'dead' { return $age -lt 6 }                           # 死节点：6 小时内不再试
-        'unstable' { return $age -lt 24 }                      # 轮换/不稳：24 小时内不再试
+        'bad' { return $age -lt 24 * 7 }                       # Datacenter / high fraud / blacklist / wrong country: skip 7 days
+        'isp' { return ($age -lt 24 * 7) -and $IspFilter -and ($Row.isp -notmatch $IspFilter) }  # ISP mismatch: evaluate against current filter
+        'dead' { return $age -lt 6 }                           # Dead node: skip 6 hours
+        'unstable' { return $age -lt 24 }                      # Rotating / unstable: skip 24 hours
     }
     return $false
 }
@@ -483,9 +482,9 @@ function Write-ProviderCache($P, [string]$Kind, [string]$Reason) {
 }
 
 function Get-FailKind([string]$Reason) {
-    if ($Reason -match '死节点') { return 'dead' }
-    if ($Reason -match '轮换|不稳定|复测') { return 'unstable' }
-    if ($Reason -match '不在指定运营商') { return 'isp' }
+    if ($Reason -match 'Dead node') { return 'dead' }
+    if ($Reason -match 'rotating|unstable|Recheck') { return 'unstable' }
+    if ($Reason -match 'ISP mismatch') { return 'isp' }
     if ($Reason -match 'ip-api') { return 'unknown' }
     return 'bad'
 }
@@ -496,28 +495,28 @@ function Get-Providers([string]$LocId) {
     for ($round = 0; $round -lt 10 -and $all.Count -lt $MaxProviders; $round++) {
         $body = @{ specs = @(@{ location_id = $LocId }); count = 200; exclude_client_ids = @($seen.Keys) }
         $r = Invoke-Ur POST '/network/find-providers2' $body $ApiKey
-        if ($r.error) { throw "find-providers2 被拒：$($r.error.message)" }
+        if ($r.error) { throw "find-providers2 rejected: $($r.error.message)" }
         $batch = @($r.providers | Where-Object { $_ -and -not $seen.ContainsKey("$($_.client_id)") })
         if ($batch.Count -eq 0) { break }
         foreach ($b in $batch) { $seen["$($b.client_id)"] = 1; [void]$all.Add($b) }
-        Say "已枚举 $($all.Count) 个提供商"
+        Say "Enumerated $($all.Count) providers"
     }
     $list = @($all)
 
-    # 预判 1：服务端外部探测时被网站拒过的（reputation_failed_names 非空），说明出口 IP 已被拉黑，直接跳过
+    # Pre-filter 1: skip providers flagged by server reputation checks
     $repBad = @($list | Where-Object { $_.reputation_failed_names })
     if ($repBad.Count -gt 0) {
         $list = @($list | Where-Object { -not $_.reputation_failed_names })
-        Say "预判：$($repBad.Count) 个提供商被网站拒过（信誉差），跳过" DarkYellow
+        Say "Pre-filter: skipped $($repBad.Count) provider(s) with failed reputation checks" DarkYellow
     }
-    # 预判 2：以前测过的提供商，按缓存结论跳过
+    # Pre-filter 2: skip previously failed providers from cache
     $cache = Get-ProviderCache
     if ($cache.Count -gt 0) {
         $before = $list.Count
         $list = @($list | Where-Object { -not (Test-SkipByCache $cache["$($_.client_id)"]) })
-        Say "预判：$($before - $list.Count) 个提供商以前测过不合格（机房/非目标运营商/刚死过），跳过" DarkYellow
+        Say "Pre-filter: skipped $($before - $list.Count) previously failed provider(s) from cache" DarkYellow
 
-        # 缓存里同一批次 24 小时内坏过 2 个以上、没成过的：整批跳过
+        # Skip entire batches with 2+ bad/dead entries and 0 successes in the last 24h
         $cBad = @{}; $cOk = @{}
         foreach ($row in $cache.Values) {
             if (((Get-Date) - [datetime]$row.time).TotalHours -gt 24) { continue }
@@ -527,17 +526,17 @@ function Get-Providers([string]$LocId) {
         }
         $before = $list.Count
         $list = @($list | Where-Object { $k = Get-BatchKey $_.client_id; -not ([int]$cBad[$k] -ge 2 -and -not $cOk[$k]) })
-        if ($before -ne $list.Count) { Say "预判：$($before - $list.Count) 个提供商所在批次以前成片死/机房，整批跳过" DarkYellow }
+        if ($before -ne $list.Count) { Say "Pre-filter: skipped $($before - $list.Count) provider(s) from previously dead/datacenter batches" DarkYellow }
     }
 
     if ($ProviderFilter) {
         $list = @($list | Where-Object { "$($_.location.city) $($_.location.region)" -match $ProviderFilter })
-        Say "按 -ProviderFilter '$ProviderFilter' 过滤后剩 $($list.Count) 个"
+        Say "Filtered by -ProviderFilter '$ProviderFilter': $($list.Count) remaining"
     }
-    # 指定了运营商时，把它覆盖的州排前面（别的州基本抽不到这家）
+    # Prioritize ISP footprint states when IspFilter is set
     $pref = $PreferRegion
     if (-not $pref -and $IspFilter) {
-        # 美国主要家宽的覆盖州（大致范围）；-IspFilter 里写了谁就取谁的并集
+        # Approximate US residential ISP coverage states
         $footprints = [ordered]@{
             'AT&?T'             = 'Alabama|Arkansas|California|Florida|Georgia|Illinois|Indiana|Kansas|Kentucky|Louisiana|Michigan|Mississippi|Missouri|Nevada|North Carolina|Ohio|Oklahoma|South Carolina|Tennessee|Texas|Wisconsin'
             'Comcast|Xfinity'   = 'Pennsylvania|New Jersey|Delaware|Maryland|Virginia|District of Columbia|Massachusetts|Connecticut|New Hampshire|Vermont|Illinois|Indiana|Michigan|Minnesota|Colorado|Utah|Washington|Oregon|California|Florida|Georgia|Tennessee|Texas|New Mexico|Arizona'
@@ -553,15 +552,15 @@ function Get-Providers([string]$LocId) {
     }
     if ($pref) {
         $n = @($list | Where-Object { "$($_.location.region)" -match $pref }).Count
-        Say "优先试覆盖区内的提供商：$n 个（其余排后面）" Cyan
+        Say "Prioritizing providers inside coverage regions: $n (others queued after)" Cyan
     }
-    # 预判 3：ID 连号扎堆（同一批批量上线）的排到最后
+    # Pre-filter 3: deprioritize clustered sequential IDs (likely bulk farms)
     $batchSize = @{}
     foreach ($x in $list) { $k = Get-BatchKey $x.client_id; $batchSize[$k] = 1 + [int]$batchSize[$k] }
     $farm = @($list | Where-Object { $batchSize[(Get-BatchKey $_.client_id)] -ge 6 })
     if ($farm.Count -gt 0) {
         $groups = @($farm | ForEach-Object { Get-BatchKey $_.client_id } | Sort-Object -Unique).Count
-        Say "预判：$($farm.Count) 个提供商 ID 连号扎堆（$groups 批，疑似批量挂机），排到最后" DarkYellow
+        Say "Pre-filter: deprioritized $($farm.Count) provider(s) in $groups clustered batch(es) (likely bulk farms)" DarkYellow
     }
     return @($list | Sort-Object @{ Expression = { if ($batchSize[(Get-BatchKey $_.client_id)] -ge 6) { 1 } else { 0 } }; Ascending = $true },
         @{ Expression = { if ($pref -and "$($_.location.region)" -match $pref) { 0 } else { 1 } }; Ascending = $true },
@@ -569,27 +568,27 @@ function Get-Providers([string]$LocId) {
         @{ Expression = { [double]$_.estimated_bytes_per_second }; Descending = $true })
 }
 
-# ---------------------------------------------------------------- 各模式
+# ---------------------------------------------------------------- Modes
 
 function Invoke-Setup {
     Write-Host ''
-    Write-Host '第 1 步：浏览器会打开设置页，请先登录，然后点「生成授权码」（auth code，5 分钟内有效）' -ForegroundColor Cyan
+    Write-Host 'Step 1: Opening ur.io settings page in browser. Sign in and click "Generate Auth Code" (valid for 5 minutes).' -ForegroundColor Cyan
     try { Start-Process 'https://ur.io/app/account/settings' } catch {}
-    $code = (Read-Host '第 2 步：把授权码粘贴到这里，回车').Trim()
-    if (-not $code) { throw '没输入授权码' }
+    $code = (Read-Host 'Step 2: Paste the auth code here and press Enter').Trim()
+    if (-not $code) { throw 'No auth code entered' }
     $r = Invoke-Ur POST '/auth/code-login' @{ auth_code = $code }
-    if (-not $r.by_jwt) { throw "授权码换 JWT 失败（多半是过期或抄错，重新生成再试）：$($r | ConvertTo-Json -Depth 5 -Compress)" }
+    if (-not $r.by_jwt) { throw "Failed to exchange auth code for JWT (likely expired or typo): $($r | ConvertTo-Json -Depth 5 -Compress)" }
     $k = Invoke-Ur POST '/account/api-key' @{ name = "ur-gacha-$(Get-Date -Format 'MMdd')" } $r.by_jwt
-    if (-not $k.api_key) { throw "换 API Key 失败：$($k | ConvertTo-Json -Depth 5 -Compress)" }
+    if (-not $k.api_key) { throw "Failed to create API Key: $($k | ConvertTo-Json -Depth 5 -Compress)" }
     New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null
     [IO.File]::WriteAllText($KeyFile, $k.api_key, (New-Object System.Text.UTF8Encoding $false))
-    Say "API Key 已保存到 $KeyFile —— 等于账号操作权，别发给任何人" Green
+    Say "API Key saved to $KeyFile — keep it private (grants full account access)" Green
 }
 
-# 测账号里每个代理当前的出口（顺便算一次使用，刷新 30 天闲置计时）
+# Check current exit IP for each proxy in account (also resets 30-day inactivity timer)
 function Invoke-Check {
     $exist = Get-UrProxies
-    if ($exist.Count -eq 0) { Say '账号里没有代理（可能被删了，或闲置 30 天作废了）。有提供商ID 就用菜单 7 重钉' Yellow; return }
+    if ($exist.Count -eq 0) { Say 'No proxies in account (deleted or expired after 30 days idle). Use option 7 to re-pin if you have a Provider ID.' Yellow; return }
     $i = 0
     foreach ($c in $exist) {
         $i++
@@ -597,48 +596,48 @@ function Invoke-Check {
         $ph = $pc.proxy_host; $port = $pc.http_proxy_port
         if ($pc.http_proxy_url) { $u = [Uri]$pc.http_proxy_url; $ph = $u.Host; $port = $u.Port }
         $P = [pscustomobject]@{ Host = $ph; Port = $port; Token = $pc.auth_token }
-        Say "[$i] $($ph):$port  client_id=$($c.client_id)  测出口中..."
+        Say "[$i] $($ph):$port  client_id=$($c.client_id)  probing exit IP..."
         $ip = Get-ExitIp $P
         if (-not $ip) { $ip = Get-ExitIp $P }
-        if (-not $ip) { Say "[$i] 没响应：提供商可能掉线了，等一会再测；长期不通就删掉、用菜单 7 重钉" Red; continue }
+        if (-not $ip) { Say "[$i] No response: provider may be offline; retry later or delete and re-pin with option 7" Red; continue }
         $info = Get-IpInfo $ip
         $color = if ($info -and -not $info.hosting) { 'Green' } else { 'Yellow' }
-        Say "[$i] 出口 $ip | $($info.isp) | $($info.countryCode) $($info.regionName) $($info.city) | hosting=$($info.hosting)" $color
-        Say "    对一下 UR_合格_*.txt 里记的 IP，不一样就说明提供商换 IP 或掉线了" DarkGray
+        Say "[$i] Exit $ip | $($info.isp) | $($info.countryCode) $($info.regionName) $($info.city) | hosting=$($info.hosting)" $color
+        Say "    Compare against UR_Qualified_*.txt to see if the provider changed IP" DarkGray
     }
 }
 
-# 按提供商ID 重新钉一个代理（原来那个代理被删/作废，或出口变了时用）
+# Re-pin a proxy by Provider ID
 function Invoke-Repin([string]$ProviderId) {
     $script:RunId = 'repin_' + (Get-Date -Format 'yyyyMMdd_HHmmss')
     $script:TargetCC = ''
     $p = New-UrProxy @{ client_id = $ProviderId.Trim() }
     if ($p.Error) {
-        Say "建代理被拒：$($p.Error.message)" Red
-        Say '槽位满了就先用菜单 5 删掉旧的（坏掉的那个）再重钉' Yellow
+        Say "CreateProxy rejected: $($p.Error.message)" Red
+        Say 'If slots are full, delete the broken proxy via option 5 before re-pinning' Yellow
         return
     }
-    $p.Tag = 'UR-repin'; $p.ProviderId = $ProviderId.Trim(); $p.Source = "重钉 provider=$($p.ProviderId)"
-    Say "已建 $($p.Host):$($p.Port)，测出口中..."
+    $p.Tag = 'UR-repin'; $p.ProviderId = $ProviderId.Trim(); $p.Source = "Re-pin provider=$($p.ProviderId)"
+    Say "Created $($p.Host):$($p.Port), probing exit IP..."
     $r = Test-Candidate $p
     if ($r.Pass) {
-        Write-Ledger $p '★重钉' ''
-        Write-ProviderCache $p 'ok' '重钉合格'
+        Write-Ledger $p '★Re-pinned' ''
+        Write-ProviderCache $p 'ok' 'Re-pin qualified'
         Save-Winners @($p)
-        Say "重钉成功：$($p.Ip) | $($p.Isp) | 欺诈分 $($p.Fraud)" Green
-        Say "新的配置文件：UR_FlClash_$($script:RunId).yaml / UR_v2rayN_$($script:RunId).txt（旧配置作废，换成这个）" Green
+        Say "Re-pin succeeded: $($p.Ip) | $($p.Isp) | Fraud $($p.Fraud)" Green
+        Say "New configs: UR_FlClash_$($script:RunId).yaml / UR_v2rayN_$($script:RunId).txt (replace old config)" Green
     }
     else {
         Remove-UrProxy $p.ClientId | Out-Null
-        Write-Ledger $p '删' "重钉失败：$($r.Reason)"
-        Say "重钉失败：$($r.Reason)  [$($p.Ip)]。这户人家可能掉线或换了 IP，过几个小时再试，或者重新抽" Red
+        Write-Ledger $p 'Dropped' "Re-pin failed: $($r.Reason)"
+        Say "Re-pin failed: $($r.Reason)  [$($p.Ip)]. Provider may be offline or changed IP; retry later or run a new search." Red
     }
 }
 
 function Invoke-ListLocations {
     $locs = Get-Locations | Sort-Object { [int]$_.provider_count } -Descending
-    $locs | Select-Object @{ n = '代码'; e = { $_.country_code.ToUpper() } }, @{ n = '国家'; e = { $_.name } },
-    @{ n = '提供商数'; e = { $_.provider_count } }, @{ n = 'location_id'; e = { $_.location_id } } | Format-Table -AutoSize | Out-Host
+    $locs | Select-Object @{ n = 'Code'; e = { $_.country_code.ToUpper() } }, @{ n = 'Country'; e = { $_.name } },
+    @{ n = 'Providers'; e = { $_.provider_count } }, @{ n = 'location_id'; e = { $_.location_id } } | Format-Table -AutoSize | Out-Host
 }
 
 function Invoke-Gacha {
@@ -650,12 +649,12 @@ function Invoke-Gacha {
     $occupied = Resolve-ExistingProxies
     if ($occupied -gt 0) {
         $script:Slots = $Slots - $occupied
-        Say "保留 $occupied 个旧代理，本轮可用槽位按 $($script:Slots) 算" Yellow
-        if ($script:Slots -le 0) { throw '没有空槽位了，先删掉旧代理（菜单 5）再抽' }
+        Say "Keeping $occupied existing proxy/proxies; available slots for this run: $($script:Slots)" Yellow
+        if ($script:Slots -le 0) { throw 'No free slots available; delete old proxies (option 5) first' }
     }
-    if ($Want -gt $Slots) { $script:Want = $Slots; Say "合格数量不能超过槽位数，已改为 $Slots" Yellow }
+    if ($Want -gt $Slots) { $script:Want = $Slots; Say "Target count cannot exceed free slots; adjusted to $Slots" Yellow }
 
-    # 解析国家
+    # Resolve target country
     $locs = Get-Locations
     if ($LocationId) {
         $loc = $locs | Where-Object { $_.location_id -eq $LocationId } | Select-Object -First 1
@@ -663,22 +662,22 @@ function Invoke-Gacha {
     }
     else {
         $loc = $locs | Where-Object { $_.country_code -eq $Country.ToLower() } | Select-Object -First 1
-        if (-not $loc) { throw "找不到国家代码 $Country，先用 -ListLocations 看看有哪些" }
+        if (-not $loc) { throw "Country code $Country not found; run -ListLocations to view available codes" }
         $script:LocId = $loc.location_id
     }
     $script:TargetCC = ''
     if ($loc) {
         $script:TargetCC = $loc.country_code.ToUpper()
-        Say "目标：$($loc.name)（$($script:TargetCC)），池子 $($loc.provider_count) 个提供商，模式：$(if ($Mode -eq 'pin') { '固定运营商' } else { '平抽' })$(if ($IspFilter) { "，运营商：$IspFilter" })" Cyan
+        Say "Target: $($loc.name) ($($script:TargetCC)), pool $($loc.provider_count) providers, mode: $(if ($Mode -eq 'pin') { 'Pinned ISP' } else { 'Random' })$(if ($IspFilter) { ", ISP: $IspFilter" })" Cyan
     }
 
     $queue = $null
     if ($Mode -eq 'pin') {
         $provs = Get-Providers $script:LocId
-        if ($provs.Count -eq 0) { throw '一个提供商都没枚举到' }
+        if ($provs.Count -eq 0) { throw 'No providers found' }
         $queue = New-Object System.Collections.Queue
         foreach ($p in $provs) { $queue.Enqueue($p) }
-        Say "固定运营商候选 $($queue.Count) 个，按 覆盖州优先 > tier 小 > 带宽大 的顺序逐个试" Cyan
+        Say "Pinned mode queued $($queue.Count) candidates (ordered by coverage region > lower tier > higher bandwidth)" Cyan
     }
 
     $script:RunId = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -692,35 +691,35 @@ function Invoke-Gacha {
 
     try {
         while ($winners.Count -lt $Want) {
-            # 1) 到点的候选做复测
+            # 1) Recheck candidates whose wait period elapsed
             foreach ($c in @($pending)) {
                 if (((Get-Date) - $c.PassTime).TotalSeconds -lt $script:RecheckSec) { continue }
-                Say "[$($c.Tag)] 复测中（初筛时出口 $($c.Ip)）..."
+                Say "[$($c.Tag)] Rechecking (initial exit $($c.Ip))..."
                 $s = Test-Stable $c 3
                 [void]$pending.Remove($c)
                 if ($s.Verdict -eq 'stable' -and $s.Ip -eq $c.Ip) {
                     [void]$winners.Add($c)
-                    Write-Ledger $c '★合格' ''
-                    Write-ProviderCache $c 'ok' '合格'
+                    Write-Ledger $c '★Qualified' ''
+                    Write-ProviderCache $c 'ok' 'Qualified'
                     Save-Winners $winners
-                    Say "[$($c.Tag)] ★合格  $($c.Ip)  $($c.Isp)  欺诈分 $($c.Fraud)" Green
+                    Say "[$($c.Tag)] ★Qualified  $($c.Ip)  $($c.Isp)  Fraud $($c.Fraud)" Green
                     if ($winners.Count -ge $Want) { break }
                 }
                 else {
-                    $reason = "复测变了：$($s.All)"
+                    $reason = "Recheck changed: $($s.All)"
                     Remove-UrProxy $c.ClientId | Out-Null
-                    Write-Ledger $c '删' $reason
+                    Write-Ledger $c 'Dropped' $reason
                     Write-ProviderCache $c 'unstable' $reason
-                    Say "[$($c.Tag)] 复测失败，已删（$reason）" DarkYellow
+                    Say "[$($c.Tag)] Recheck failed, deleted ($reason)" DarkYellow
                 }
             }
             if ($winners.Count -ge $Want) { break }
 
-            # 2) 还能不能继续抽
+            # 2) Check whether more attempts are possible
             $hasSource = ($Mode -eq 'random') -or ($null -ne $retry) -or ($queue.Count -gt 0)
             if ($draws -ge $MaxDraws -or -not $hasSource) {
                 if ($pending.Count -eq 0) { break }
-                Say "不再新抽，等待 $($pending.Count) 个候选复测..."
+                Say "No more draws; waiting for $($pending.Count) pending candidate(s) to recheck..."
                 Start-Sleep -Seconds 30; continue
             }
             if (($Slots - $winners.Count - $pending.Count) -le 0) {
@@ -728,28 +727,28 @@ function Invoke-Gacha {
                 if ($next) {
                     $left = [int][math]::Ceiling(($next - (Get-Date)).TotalSeconds)
                     if ($left -gt 0) {
-                        Say ("槽位已满，还没到复测时间：{0} 分 {1} 秒后（{2}）复测，这期间不用管" -f [int][math]::Floor($left / 60), ($left % 60), $next.ToString('HH:mm:ss')) DarkGray
+                        Say ("Slots full; next recheck in {0}m {1}s (at {2})" -f [int][math]::Floor($left / 60), ($left % 60), $next.ToString('HH:mm:ss')) DarkGray
                         Start-Sleep -Seconds ([math]::Min(60, [math]::Max(1, $left))); continue
                     }
                     continue
                 }
-                Say "槽位已满（候选 $($pending.Count) / 合格 $($winners.Count)），等待..." DarkGray
+                Say "Slots full (pending $($pending.Count) / qualified $($winners.Count)), waiting..." DarkGray
                 Start-Sleep -Seconds 30; continue
             }
 
-            # 3) 抽一个
+            # 3) Draw next candidate
             $source = ''
-            if ($Mode -eq 'random') { $connect = @{ location_id = $script:LocId }; $source = '平抽' }
+            if ($Mode -eq 'random') { $connect = @{ location_id = $script:LocId }; $source = 'Random' }
             else {
                 if ($retry) { $prov = $retry; $retry = $null }
                 else {
-                    # 同一批次已经坏了 2 个、一个没成的，剩下的整批跳过
+                    # Skip remaining providers in batches with 2+ failures and 0 successes
                     $prov = $null
                     while ($queue.Count -gt 0) {
                         $cand = $queue.Dequeue()
                         $bk = Get-BatchKey $cand.client_id
                         if ([int]$batchBad[$bk] -ge 2 -and [int]$batchOk[$bk] -eq 0) {
-                            if (-not $batchSkipped[$bk]) { Say "批次 $bk-… 已坏 $($batchBad[$bk]) 个，同批剩下的全部跳过" DarkYellow; $batchSkipped[$bk] = $true }
+                            if (-not $batchSkipped[$bk]) { Say "Batch $bk-... has $($batchBad[$bk]) bad nodes; skipping remaining providers in this batch" DarkYellow; $batchSkipped[$bk] = $true }
                             continue
                         }
                         $prov = $cand; break
@@ -758,46 +757,46 @@ function Invoke-Gacha {
                 }
                 $connect = @{ client_id = "$($prov.client_id)" }
                 $mbps = [math]::Round([double]$prov.estimated_bytes_per_second * 8 / 1e6, 1)
-                $source = "固定 $($prov.location.region) $($prov.location.city) tier$($prov.tier) ~${mbps}Mbps provider=$($prov.client_id)"
+                $source = "Pinned $($prov.location.region) $($prov.location.city) tier$($prov.tier) ~${mbps}Mbps provider=$($prov.client_id)"
             }
 
             Wait-CreateQuota
             try { $p = New-UrProxy $connect }
-            catch { Say "建代理出错：$_" Red; if ($Mode -eq 'pin') { $retry = $prov }; Start-Sleep -Seconds 5; continue }
+            catch { Say "CreateProxy error: $_" Red; if ($Mode -eq 'pin') { $retry = $prov }; Start-Sleep -Seconds 5; continue }
 
             if ($p.Error) {
                 if ($Mode -eq 'pin') { $retry = $prov }
-                # 形如 "Your plan allows 5 new proxies a minute"：频率限制，按真实数字控速，不算被拒
+                # e.g. "Your plan allows 5 new proxies a minute": throttle to real limit
                 if ("$($p.Error.message)" -match 'allows (\d+) new prox\w* a minute') {
                     $script:CreatePerMin = [int]$Matches[1]
-                    Say "撞到频率限制（每分钟 $($script:CreatePerMin) 个），等这一分钟过去..." DarkGray
+                    Say "Hit creation rate limit ($($script:CreatePerMin)/min), waiting for window reset..." DarkGray
                     $script:CreateTimes.Clear()
                     for ($i = 0; $i -lt $script:CreatePerMin; $i++) { [void]$script:CreateTimes.Add((Get-Date)) }
                     continue
                 }
                 $rejects++
-                Say "建代理被拒：$($p.Error.message)" Yellow
-                # 形如 "Your plan's limit of 1 active proxy is reached"：按真实上限收紧槽位
+                Say "CreateProxy rejected: $($p.Error.message)" Yellow
+                # e.g. "Your plan's limit of 1 active proxy is reached": tighten slot cap
                 if ("$($p.Error.message)" -match 'limit of (\d+) active prox') {
                     $cap = [int]$Matches[1]
                     $ours = $winners.Count + $pending.Count
                     if ($cap -lt $script:Slots) {
                         $script:Slots = $cap
-                        Say "套餐实际上限是 $cap 个代理，槽位已改为 $cap" Yellow
+                        Say "Actual plan limit is $cap proxy/proxies; adjusted slot cap to $cap" Yellow
                         if ($Want -gt $cap) { $script:Want = [math]::Max(1, $cap) }
                     }
                     if ($ours -eq 0) {
-                        Say '槽位被账号里别的代理占满了。重新运行脚本会列出它们并问你要不要删，或者用菜单 5 / https://ur.io/app/proxies 手动删。' Red
+                        Say 'All slots are occupied by other proxies in this account. Re-run to delete them, or remove manually via option 5 / https://ur.io/app/proxies.' Red
                         break
                     }
                     if ($ours -ge $cap) { $script:Slots = $ours; Start-Sleep -Seconds 30; continue }
                 }
                 if ($pending.Count -gt 0) { Start-Sleep -Seconds 30; continue }
                 if ($rejects -ge 6) {
-                    Say '连续被拒 6 次。可能是账号里已有别的代理占着槽位（去控制台删掉，或用 -Slots 调小），也可能是创建频率限制，过一会再跑。' Red
+                    Say 'Rejected 6 times in a row. Slots may be full (check option 5 or lower -Slots), or creation rate limit was hit; retry later.' Red
                     break
                 }
-                Say '可能触发了创建频率限制，等 60 秒再试...' Yellow
+                Say 'Possible creation rate limit hit; waiting 60s before retry...' Yellow
                 Start-Sleep -Seconds 60; continue
             }
             [void]$script:CreateTimes.Add((Get-Date))
@@ -807,7 +806,7 @@ function Invoke-Gacha {
             $bk = ''
             if ($Mode -eq 'pin') { $p.ProviderId = "$($prov.client_id)"; $bk = Get-BatchKey $prov.client_id }
             $current = $p
-            Say "[$($p.Tag)] 已建 $($p.Host):$($p.Port)，测出口中...  ($source)"
+            Say "[$($p.Tag)] Created $($p.Host):$($p.Port), probing exit IP...  ($source)"
 
             $r = Test-Candidate $p
             if ($bk) {
@@ -815,90 +814,90 @@ function Invoke-Gacha {
                 elseif ((Get-FailKind $r.Reason) -in @('dead', 'bad')) { $batchBad[$bk] = 1 + [int]$batchBad[$bk] }
             }
             if ($r.Pass -and $Mode -eq 'pin') {
-                # 固定的出口绑在提供商上，不会自己轮换：原地隔 N 秒确认一次就够，不排队空等
-                Say "[$($p.Tag)] 初筛通过 $($p.Ip) | $($p.Isp) | 欺诈分 $($p.Fraud)，$($script:RecheckSec) 秒后原地确认..." Green
+                # Pinned mode binds directly to provider: short in-place confirmation is sufficient
+                Say "[$($p.Tag)] Initial pass $($p.Ip) | $($p.Isp) | Fraud $($p.Fraud); confirming in $($script:RecheckSec)s..." Green
                 Start-Sleep -Seconds $script:RecheckSec
                 $s = Test-Stable $p 3
                 if ($s.Verdict -eq 'stable' -and $s.Ip -eq $p.Ip) {
                     [void]$winners.Add($p)
-                    Write-Ledger $p '★合格' ''
-                    Write-ProviderCache $p 'ok' '合格'
+                    Write-Ledger $p '★Qualified' ''
+                    Write-ProviderCache $p 'ok' 'Qualified'
                     Save-Winners $winners
-                    Say "[$($p.Tag)] ★合格  $($p.Ip)  $($p.Isp)  欺诈分 $($p.Fraud)" Green
+                    Say "[$($p.Tag)] ★Qualified  $($p.Ip)  $($p.Isp)  Fraud $($p.Fraud)" Green
                 }
                 else {
-                    $reason = "确认时变了：$($s.All)"
+                    $reason = "Recheck changed: $($s.All)"
                     Remove-UrProxy $p.ClientId | Out-Null
-                    Write-Ledger $p '删' $reason
+                    Write-Ledger $p 'Dropped' $reason
                     Write-ProviderCache $p 'unstable' $reason
-                    Say "[$($p.Tag)] 确认失败，已删（$reason）" DarkYellow
+                    Say "[$($p.Tag)] Confirmation failed, deleted ($reason)" DarkYellow
                 }
             }
             elseif ($r.Pass) {
                 $p.PassTime = Get-Date
                 [void]$pending.Add($p)
-                Write-Ledger $p '初筛过' "等 $($script:RecheckSec) 秒复测"
-                Say "[$($p.Tag)] 初筛通过 $($p.Ip) | $($p.Isp) | 欺诈分 $($p.Fraud)，$([math]::Round($script:RecheckSec / 60, 1)) 分钟后复测（平抽出口会轮换，需要隔一段时间看）" Green
+                Write-Ledger $p 'InitialPass' "Recheck in $($script:RecheckSec)s"
+                Say "[$($p.Tag)] Initial pass $($p.Ip) | $($p.Isp) | Fraud $($p.Fraud); rechecking in $([math]::Round($script:RecheckSec / 60, 1)) min (random exits can rotate)" Green
             }
             else {
                 Remove-UrProxy $p.ClientId | Out-Null
-                Write-Ledger $p '删' $r.Reason
+                Write-Ledger $p 'Dropped' $r.Reason
                 Write-ProviderCache $p (Get-FailKind $r.Reason) $r.Reason
                 $ipTxt = if ($p.Ip) { $p.Ip } else { '-' }
-                Say "[$($p.Tag)] 淘汰：$($r.Reason)  [$ipTxt]" DarkGray
+                Say "[$($p.Tag)] Rejected: $($r.Reason)  [$ipTxt]" DarkGray
             }
             $current = $null
             Start-Sleep -Seconds 2
         }
     }
     finally {
-        if ($current) { Say "清理正在测试的 $($current.Tag)..." Yellow; Remove-UrProxy $current.ClientId | Out-Null }
+        if ($current) { Say "Cleaning up in-progress $($current.Tag)..." Yellow; Remove-UrProxy $current.ClientId | Out-Null }
         foreach ($c in @($pending)) {
-            Say "清理未完成复测的 $($c.Tag)（$($c.Ip)）..." Yellow
-            if (Remove-UrProxy $c.ClientId) { Write-Ledger $c '删' '中断/结束时未完成复测' }
+            Say "Cleaning up unconfirmed $($c.Tag) ($($c.Ip))..." Yellow
+            if (Remove-UrProxy $c.ClientId) { Write-Ledger $c 'Dropped' 'Unconfirmed on stop/interrupt' }
         }
         Write-Host ''
-        Say "本轮共抽 $draws 个，合格 $($winners.Count) 个。账本：$LedgerFile" Cyan
+        Say "Run complete: tried $draws, qualified $($winners.Count). Ledger: $LedgerFile" Cyan
         if ($winners.Count -gt 0) {
-            Say "成品已保存（$OutDir）：" Green
-            Say "  UR_合格_$($script:RunId).txt     地址/用户名/client_id 明细" Green
-            Say "  UR_FlClash_$($script:RunId).yaml  FlClash/Clash 直接导入" Green
-            Say "  UR_v2rayN_$($script:RunId).txt   v2rayN/v2rayNG 剪贴板导入" Green
-            Say '用之前记得再测一次出口，固定的也可能因为提供商下线而变。' Gray
+            Say "Exports saved in ($OutDir):" Green
+            Say "  UR_Qualified_$($script:RunId).txt   Full parameters & client guide" Green
+            Say "  UR_FlClash_$($script:RunId).yaml    FlClash / Clash direct import" Green
+            Say "  UR_v2rayN_$($script:RunId).txt     v2rayN / v2rayNG clipboard import" Green
+            Say 'Tip: re-check exit IP before use, as pinned providers can go offline.' Gray
         }
     }
 }
 
-# ---------------------------------------------------------------- 入口
+# ---------------------------------------------------------------- Entry Point
 
-# 不带参数双击运行时给个菜单
+# Show interactive menu when launched with no arguments
 $manage = $false
 if ($PSBoundParameters.Count -eq 0) {
     Write-Host ''
-    Write-Host '  URnetwork 自动抽卡' -ForegroundColor Cyan
-    Write-Host '  1. 首次设置：拿长期 API Key（只需做一次）'
-    Write-Host '  2. 平抽（随机分配出口）'
-    Write-Host '  3. 固定运营商抽（选 AT&T / Comcast 等，出口不轮换，推荐）'
-    Write-Host '  4. 查看各国池子大小'
-    Write-Host '  5. 查看 / 删除账号里已有的代理'
-    Write-Host '  6. 检查代理现在的出口 IP（用前测一下；每月至少跑一次防闲置作废）'
-    Write-Host '  7. 按提供商ID 重钉（出口变了或代理没了时用）'
+    Write-Host '  URnetwork Residential IP Selector (CLI)' -ForegroundColor Cyan
+    Write-Host '  1. First-time setup: get long-term API Key (one-time)'
+    Write-Host '  2. Random mode (randomly assigned exit IP)'
+    Write-Host '  3. Pinned ISP mode (AT&T / Comcast, fixed exit, recommended)'
+    Write-Host '  4. List country pool sizes'
+    Write-Host '  5. View / delete existing account proxies'
+    Write-Host '  6. Check current exit IPs (run monthly to avoid 30-day expiry)'
+    Write-Host '  7. Re-pin by Provider ID (if exit IP changed or proxy died)'
     Write-Host ''
     $manage = $false
-    switch ((Read-Host '选一个数字').Trim()) {
+    switch ((Read-Host 'Select an option').Trim()) {
         '1' { $Setup = $true }
         '2' { $Mode = 'random' }
         '3' { $Mode = 'pin' }
         '4' { $ListLocations = $true }
         '5' { $manage = $true }
         '6' { $Check = $true }
-        '7' { $Repin = (Read-Host '提供商ID（在 UR_合格_*.txt 的「提供商ID」那行）').Trim(); if (-not $Repin) { return } }
+        '7' { $Repin = (Read-Host 'Provider ID (see "Provider ID" line in UR_Qualified_*.txt)').Trim(); if (-not $Repin) { return } }
         default { return }
     }
     if (-not $Setup -and -not $ListLocations -and -not $manage -and -not $Check -and -not $Repin) {
-        $v = (Read-Host '国家代码，如 US / JP / HK / TW（回车 = US）').Trim(); if ($v) { $Country = $v }
+        $v = (Read-Host 'Country code, e.g. US / JP / HK / TW (Enter = US)').Trim(); if ($v) { $Country = $v }
         if ($Mode -eq 'pin' -and $Country -eq 'US') {
-            # 固定抽 = 固定运营商：从列表里选，只抽这几家
+            # Pinned US ISP presets
             $ispMenu = [ordered]@{
                 '1' = @('AT&T', 'AT&T')
                 '2' = @('Comcast (Xfinity)', 'Comcast')
@@ -907,19 +906,19 @@ if ($PSBoundParameters.Count -eq 0) {
                 '5' = @('Cox', 'Cox Communications')
                 '6' = @('Frontier', 'Frontier')
             }
-            Write-Host '  固定运营商（只抽这几家，会自动优先试它们覆盖的州）：'
+            Write-Host '  Pinned ISPs (coverage states are prioritized automatically):'
             foreach ($k in $ispMenu.Keys) { Write-Host "    $k. $($ispMenu[$k][0])" }
-            $v = (Read-Host '选运营商，可多选如 1,2（回车 = 1 AT&T）').Trim()
+            $v = (Read-Host 'Choose ISP(s), comma-separated e.g. 1,2 (Enter = 1 AT&T)').Trim()
             if (-not $v) { $v = '1' }
             $picked = @($v -split '[,，\s]+' | Where-Object { $ispMenu.Contains($_) } | Sort-Object -Unique)
             if ($picked.Count -eq 0) { $picked = @('1') }
             $IspFilter = ($picked | ForEach-Object { $ispMenu[$_][1] }) -join '|'
-            Write-Host ("  已固定：{0}" -f (($picked | ForEach-Object { $ispMenu[$_][0] }) -join ' + ')) -ForegroundColor Cyan
+            Write-Host ("  Pinned: {0}" -f (($picked | ForEach-Object { $ispMenu[$_][0] }) -join ' + ')) -ForegroundColor Cyan
         }
         else {
-            $v = (Read-Host '只要哪些运营商？关键词，多个用 | 隔开，如 NTT|KDDI（回车 = 不限）').Trim(); if ($v) { $IspFilter = $v }
+            $v = (Read-Host 'ISP filter keywords separated by |, e.g. NTT|KDDI (Enter = any)').Trim(); if ($v) { $IspFilter = $v }
         }
-        $v = (Read-Host '直连 api.bringyour.com 不通就填梯子混合端口，如 127.0.0.1:7890（回车 = 直连/TUN）').Trim(); if ($v) { $LocalProxy = $v }
+        $v = (Read-Host 'Local proxy if api.bringyour.com is blocked, e.g. 127.0.0.1:7890 (Enter = direct/TUN)').Trim(); if ($v) { $LocalProxy = $v }
     }
 }
 
@@ -929,33 +928,33 @@ try {
 
     if (-not $ApiKey) { $ApiKey = $env:UR_API_KEY }
     if (-not $ApiKey -and (Test-Path $KeyFile)) { $ApiKey = (Get-Content $KeyFile -Raw).Trim() }
-    if (-not $ApiKey) { throw '没有 API Key：先运行菜单 1（或 -Setup）' }
+    if (-not $ApiKey) { throw 'No API Key found: run option 1 (or -Setup) first' }
 
     if ($Check) { Invoke-Check; return }
     if ($Repin) { Invoke-Repin $Repin; return }
     if ($manage) {
         $exist = Get-UrProxies
-        if ($exist.Count -eq 0) { Say '账号里没有代理' Green; return }
-        Say "账号里有 $($exist.Count) 个代理：" Cyan
+        if ($exist.Count -eq 0) { Say 'No proxies in account' Green; return }
+        Say "Account has $($exist.Count) proxy/proxies:" Cyan
         Show-UrProxies $exist
-        $ans = (Read-Host '要删哪几个？填序号，逗号隔开；all = 全删；回车 = 都不删').Trim()
+        $ans = (Read-Host 'Which to delete? Numbers separated by commas; all = delete all; Enter = cancel').Trim()
         if (-not $ans) { return }
         $targets = if ($ans -eq 'all') { $exist } else {
             @($ans -split ',' | ForEach-Object { $n = 0; if ([int]::TryParse($_.Trim(), [ref]$n) -and $n -ge 1 -and $n -le $exist.Count) { $exist[$n - 1] } })
         }
-        foreach ($c in $targets) { if (Remove-UrProxy "$($c.client_id)") { Say "已删除 $($c.client_id)" Green } }
+        foreach ($c in $targets) { if (Remove-UrProxy "$($c.client_id)") { Say "Deleted $($c.client_id)" Green } }
         return
     }
     if ($Remove) {
         foreach ($id in ($Remove -split ',')) {
             $id = $id.Trim(); if (-not $id) { continue }
-            if (Remove-UrProxy $id) { Say "已删除 $id" Green }
+            if (Remove-UrProxy $id) { Say "Deleted $id" Green }
         }
         return
     }
-    if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) { throw '找不到 curl.exe（Win10 1803 以上自带）' }
+    if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) { throw 'curl.exe not found (built into Windows 10 1803+)' }
     Invoke-Gacha
 }
 catch {
-    Say "出错：$_" Red
+    Say "Error: $_" Red
 }

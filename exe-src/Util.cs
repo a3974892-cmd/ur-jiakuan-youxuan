@@ -10,7 +10,7 @@ using System.Web.Script.Serialization;
 
 namespace URGacha
 {
-    // ---------------------------------------------------------------- JSON 小工具
+    // ---------------------------------------------------------------- JSON helpers
     static class J
     {
         static readonly JavaScriptSerializer Js = Make();
@@ -76,11 +76,11 @@ namespace URGacha
         }
     }
 
-    // ---------------------------------------------------------------- 路径
+    // ---------------------------------------------------------------- Paths
     static class Paths
     {
         public static readonly string AppData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "URGacha");
-        // 和脚本版共用同一个 API Key 文件
+        // Shared API Key file with the PowerShell script version
         public static readonly string KeyFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ur-gacha", "api_key.txt");
         public static readonly string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
         public static string SettingsFile { get { return Path.Combine(AppData, "settings.json"); } }
@@ -102,18 +102,18 @@ namespace URGacha
         }
     }
 
-    // ---------------------------------------------------------------- 设置
+    // ---------------------------------------------------------------- Settings
     class Settings
     {
         public string LocalProxy = "";
         public string OutDir = "";
         public int ProbeTimeoutSec = 8;
         public int ConfirmSec = 20;
-        public object LastConfig;   // 界面上次的选择，原样存回给界面
+        public object LastConfig;   // Last UI selection, stored and restored as-is
 
         public string EffectiveOutDir
         {
-            get { return string.IsNullOrEmpty(OutDir) ? Path.Combine(Paths.ExeDir, "UR家宽优选结果") : OutDir; }
+            get { return string.IsNullOrEmpty(OutDir) ? Path.Combine(Paths.ExeDir, "UR-Residential-Results") : OutDir; }
         }
 
         public static Settings Load()
@@ -143,7 +143,7 @@ namespace URGacha
         }
     }
 
-    // ---------------------------------------------------------------- 提供商缓存（测过的结论下次直接用）
+    // ---------------------------------------------------------------- Provider cache (reuse prior verdicts)
     class CacheRow { public string Kind, Ip, Isp; public DateTime Time; }
 
     class ProviderCache
@@ -192,7 +192,7 @@ namespace URGacha
         {
             lock (lk) { return map.ToList(); }
         }
-        // 这次要不要跳过这个提供商
+        // Decide whether to skip this provider on the current run
         public bool ShouldSkip(string providerId, Regex ispRe, bool skipOk)
         {
             var r = Get(providerId);
@@ -200,18 +200,18 @@ namespace URGacha
             double h = (DateTime.Now - r.Time).TotalHours;
             switch (r.Kind)
             {
-                case "bad": return h < 24 * 7;                        // 机房/高风险/黑名单/国家不符
+                case "bad": return h < 24 * 7;                        // Datacenter / high risk / blacklisted / wrong country
                 case "isp": return h < 24 * 7 && ispRe != null && !ispRe.IsMatch(r.Isp ?? "");
                 case "dead": return h < 6;
                 case "unstable": return h < 24;
-                case "site": return h < 24;                           // 检测网站没过
-                case "ok": return skipOk;                             // 以前抽到过（已用）
+                case "site": return h < 24;                           // Failed IP check site
+                case "ok": return skipOk;                             // Previously matched (already used)
             }
             return false;
         }
     }
 
-    // ---------------------------------------------------------------- 一次抽到的代理
+    // ---------------------------------------------------------------- Single screened proxy
     class SiteCheck
     {
         public string Site, Title, Summary, Fail, Error;
@@ -273,7 +273,7 @@ namespace URGacha
         }
     }
 
-    // ---------------------------------------------------------------- 结果库（本地记住抽到过的代理）
+    // ---------------------------------------------------------------- Result store (local history of matched proxies)
     class ResultStore
     {
         readonly object lk = new object();
@@ -311,53 +311,53 @@ namespace URGacha
         public List<ProxyItem> Snapshot() { lock (lk) { return Items.ToList(); } }
     }
 
-    // ---------------------------------------------------------------- 各种格式的地址 + 说明文档
+    // ---------------------------------------------------------------- Export formats and documentation
     static class Doc
     {
-        // 返回 [格式名, 内容, 说明]
+        // Returns [format label, value, hint]
         public static List<string[]> Formats(ProxyItem p)
         {
             string h = p.Host, tk = p.Token, nm = SafeName(p);
             string pt = p.Port.ToString();
             var l = new List<string[]>();
-            l.Add(new[] { "地址:端口:用户名:密码", h + ":" + pt + ":" + tk + ":x", "面板、指纹浏览器最常用" });
-            l.Add(new[] { "用户名:密码@地址:端口", tk + ":x@" + h + ":" + pt, "部分指纹浏览器 / 工具" });
-            l.Add(new[] { "地址:端口", h + ":" + pt, "用户名、密码分开填的软件" });
-            l.Add(new[] { "用户名", tk, "密码填 x（代理不校验密码，留空也行）" });
-            l.Add(new[] { "http://用户名:密码@地址:端口", "http://" + tk + ":x@" + h + ":" + pt, "通用 HTTP 代理链接" });
-            l.Add(new[] { "v2rayN / v2rayNG 链接", "http://" + tk + "@" + h + ":" + pt + "#" + nm, "从剪贴板导入" });
+            l.Add(new[] { "host:port:user:pass", h + ":" + pt + ":" + tk + ":x", "Most common for panels & antidetect browsers" });
+            l.Add(new[] { "user:pass@host:port", tk + ":x@" + h + ":" + pt, "Some antidetect browsers / tools" });
+            l.Add(new[] { "host:port", h + ":" + pt, "Apps with separate username/password fields" });
+            l.Add(new[] { "Username", tk, "Use x as password (not verified; blank also works)" });
+            l.Add(new[] { "http://user:pass@host:port", "http://" + tk + ":x@" + h + ":" + pt, "Standard HTTP proxy URL" });
+            l.Add(new[] { "v2rayN / v2rayNG Link", "http://" + tk + "@" + h + ":" + pt + "#" + nm, "Import from clipboard" });
             if (p.HttpsPort > 0)
-                l.Add(new[] { "https://用户名:密码@地址:端口", "https://" + tk + ":x@" + h + ":" + p.HttpsPort, "TLS 加密连到代理（端口 " + p.HttpsPort + "）" });
-            l.Add(new[] { "Clash / Mihomo", "- {name: \"" + nm + "\", type: http, server: " + h + ", port: " + pt + ", username: \"" + tk + "\", password: \"x\", tls: false}", "加到 proxies: 下面" });
-            l.Add(new[] { "Clash Party 覆写（整段）", ClashPartyOverride(p), "覆写 → 新建 YAML → 粘贴 → 在订阅里启用" });
-            l.Add(new[] { "sing-box", "{\"type\": \"http\", \"tag\": \"" + nm + "\", \"server\": \"" + h + "\", \"server_port\": " + pt + ", \"username\": \"" + tk + "\", \"password\": \"x\"}", "加到 outbounds" });
-            l.Add(new[] { "Surge", nm + " = http, " + h + ", " + pt + ", " + tk + ", x", "加到 [Proxy]" });
-            l.Add(new[] { "Loon", nm + " = http," + h + "," + pt + "," + tk + ",\"x\"", "加到 [Proxy]" });
-            l.Add(new[] { "Quantumult X", "http=" + h + ":" + pt + ", username=" + tk + ", password=x, tag=" + nm, "加到 [server_local]" });
-            l.Add(new[] { "Xray（VPS 中继）", "{\"tag\": \"" + nm + "\", \"protocol\": \"http\", \"settings\": {\"servers\": [{\"address\": \"" + h + "\", \"port\": " + pt + ", \"users\": [{\"user\": \"" + tk + "\", \"pass\": \"x\"}]}]}}", "加到 outbounds，再加路由指向它" });
-            l.Add(new[] { "命令行测试", "curl.exe -s --proxy http://" + h + ":" + pt + " --proxy-user \"" + tk + ":x\" https://api.ipify.org", "返回 " + p.Ip + " 就是通的" });
+                l.Add(new[] { "https://user:pass@host:port", "https://" + tk + ":x@" + h + ":" + p.HttpsPort, "TLS-encrypted proxy connection (port " + p.HttpsPort + ")" });
+            l.Add(new[] { "Clash / Mihomo", "- {name: \"" + nm + "\", type: http, server: " + h + ", port: " + pt + ", username: \"" + tk + "\", password: \"x\", tls: false}", "Add under proxies:" });
+            l.Add(new[] { "Clash Party Override (full)", ClashPartyOverride(p), "Override -> New YAML -> Paste -> Enable in subscription" });
+            l.Add(new[] { "sing-box", "{\"type\": \"http\", \"tag\": \"" + nm + "\", \"server\": \"" + h + "\", \"server_port\": " + pt + ", \"username\": \"" + tk + "\", \"password\": \"x\"}", "Add to outbounds" });
+            l.Add(new[] { "Surge", nm + " = http, " + h + ", " + pt + ", " + tk + ", x", "Add under [Proxy]" });
+            l.Add(new[] { "Loon", nm + " = http," + h + "," + pt + "," + tk + ",\"x\"", "Add under [Proxy]" });
+            l.Add(new[] { "Quantumult X", "http=" + h + ":" + pt + ", username=" + tk + ", password=x, tag=" + nm, "Add under [server_local]" });
+            l.Add(new[] { "Xray (VPS Relay)", "{\"tag\": \"" + nm + "\", \"protocol\": \"http\", \"settings\": {\"servers\": [{\"address\": \"" + h + "\", \"port\": " + pt + ", \"users\": [{\"user\": \"" + tk + "\", \"pass\": \"x\"}]}]}}", "Add to outbounds and route traffic to it" });
+            l.Add(new[] { "CLI Test (curl)", "curl.exe -s --proxy http://" + h + ":" + pt + " --proxy-user \"" + tk + ":x\" https://api.ipify.org", "Should return " + p.Ip });
             return l;
         }
 
-        // Clash Party（Mihomo Party）YAML 覆写：节点 + 代理组 + 规则，追加到原订阅前面，机场照常用
+        // Clash Party (Mihomo Party) YAML override: prepend proxy, group, and rules while keeping existing subscription
         public static string ClashPartyOverride(ProxyItem p)
         {
             string nm = SafeName(p);
-            return "# UR家宽优选：" + p.Ip + "（" + p.Isp + "）\n" +
-                   "# 国内直连不通时，在 tls: false 后面加 , dialer-proxy: \"机场节点名\"\n" +
+            return "# UR Residential Selector: " + p.Ip + " (" + p.Isp + ")\n" +
+                   "# If direct connection fails, append , dialer-proxy: \"Your-Upstream-Node\" after tls: false\n" +
                    "+proxies:\n" +
                    "  - {name: \"" + nm + "\", type: http, server: " + p.Host + ", port: " + p.Port + ", username: \"" + p.Token + "\", password: \"x\", tls: false}\n" +
                    "\n" +
                    "+proxy-groups:\n" +
-                   "  - name: \"家宽出口\"\n" +
+                   "  - name: \"Residential-Exit\"\n" +
                    "    type: select\n" +
                    "    proxies: [\"" + nm + "\", \"DIRECT\"]\n" +
                    "\n" +
                    "+rules:\n" +
-                   "  # 测试用：打开 https://api.ipify.org 显示 " + p.Ip + " 即成功\n" +
-                   "  - DOMAIN,api.ipify.org,家宽出口\n" +
-                   "  # 按需添加要走家宽的网站，例如：\n" +
-                   "  # - DOMAIN-SUFFIX,chatgpt.com,家宽出口\n";
+                   "  # Test rule: opening https://api.ipify.org should show " + p.Ip + "\n" +
+                   "  - DOMAIN,api.ipify.org,Residential-Exit\n" +
+                   "  # Add domains you want routed via this residential IP, for example:\n" +
+                   "  # - DOMAIN-SUFFIX,chatgpt.com,Residential-Exit\n";
         }
 
         public static string SafeName(ProxyItem p)
@@ -380,9 +380,9 @@ namespace URGacha
                 sb.Append("  - name: \"" + SafeName(p) + "\"\n    type: http\n    server: " + p.Host + "\n    port: " + p.Port +
                           "\n    username: \"" + p.Token + "\"\n    password: \"x\"\n    tls: false\n");
             }
-            sb.Append("proxy-groups:\n  - name: \"UR-家宽\"\n    type: select\n    proxies:\n");
+            sb.Append("proxy-groups:\n  - name: \"UR-Residential\"\n    type: select\n    proxies:\n");
             foreach (var p in items) sb.Append("      - \"" + SafeName(p) + "\"\n");
-            sb.Append("rules:\n  - MATCH,UR-家宽\n");
+            sb.Append("rules:\n  - MATCH,UR-Residential\n");
             return sb.ToString();
         }
 
@@ -391,58 +391,58 @@ namespace URGacha
             var sb = new StringBuilder();
             string line = new string('=', 64);
             sb.AppendLine(line);
-            sb.AppendLine("  " + SafeName(p) + "    " + p.Ip + "    生成于 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
+            sb.AppendLine("  " + SafeName(p) + "    " + p.Ip + "    Generated " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
             sb.AppendLine(line);
             sb.AppendLine();
-            sb.AppendLine("【一、成色】");
-            sb.AppendLine("出口 IP     : " + p.Ip + "    " + p.Geo);
-            sb.AppendLine("运营商      : " + p.Isp + " | " + p.Org + " | " + p.As);
-            sb.AppendLine("延迟        : " + p.LatencyMs + " ms（经代理访问一次 HTTPS 的耗时）");
+            sb.AppendLine("[1. IP Quality]");
+            sb.AppendLine("Exit IP     : " + p.Ip + "    " + p.Geo);
+            sb.AppendLine("ISP         : " + p.Isp + " | " + p.Org + " | " + p.As);
+            sb.AppendLine("Latency     : " + p.LatencyMs + " ms (single HTTPS request through proxy)");
             foreach (var c in p.Checks)
             {
-                string verdict = c.Pass.HasValue ? (c.Pass.Value ? "通过" : "未通过") : "未知";
+                string verdict = c.Pass.HasValue ? (c.Pass.Value ? "PASS" : "FAIL") : "UNKNOWN";
                 sb.AppendLine(Pad(c.Title, 12) + ": " + c.Summary + "  [" + verdict + "]");
             }
-            sb.AppendLine("人工复核    : https://ping0.cc/ip/" + p.Ip);
+            sb.AppendLine("Manual Check: https://ping0.cc/ip/" + p.Ip);
             sb.AppendLine("              https://scamalytics.com/ip/" + p.Ip);
             sb.AppendLine();
-            sb.AppendLine("【二、基本参数】所有客户端都是这几样");
-            sb.AppendLine("类型        : HTTP（明文端口，不要开 TLS）");
-            sb.AppendLine("服务器      : " + p.Host);
-            sb.AppendLine("端口        : " + p.Port);
-            sb.AppendLine("用户名      : " + p.Token);
-            sb.AppendLine("密码        : x（代理不校验密码，留空也行；有的软件不许空就填 x）");
+            sb.AppendLine("[2. Basic Parameters] Used by all proxy clients");
+            sb.AppendLine("Protocol    : HTTP (plaintext port, keep TLS disabled)");
+            sb.AppendLine("Server      : " + p.Host);
+            sb.AppendLine("Port        : " + p.Port);
+            sb.AppendLine("Username    : " + p.Token);
+            sb.AppendLine("Password    : x (not verified; blank works, use x if required)");
             sb.AppendLine();
-            sb.AppendLine("【三、各种格式的地址】软件要求什么格式，就复制那个格式下面的一整行");
+            sb.AppendLine("[3. Connection Formats] Copy the line matching your client");
             sb.AppendLine();
             foreach (var f in Formats(p))
             {
-                sb.AppendLine(f[0] + "（" + f[2] + "）");
+                sb.AppendLine(f[0] + " (" + f[2] + ")");
                 sb.AppendLine(f[1]);
                 sb.AppendLine();
             }
-            sb.AppendLine("【四、各客户端怎么导入】");
-            sb.AppendLine("▸ FlClash / Clash Verge Rev / Mihomo Party：导入同目录的 .yaml 文件，代理组 UR-家宽 里选它，打开系统代理或 TUN（tls 必须是 false）");
-            sb.AppendLine("▸ v2rayN / v2rayNG：复制「v2rayN 链接」→ 从剪贴板导入；不认就手动添加 HTTP 服务器，照【二】填");
-            sb.AppendLine("▸ Shadowrocket：右上角 + → 类型 HTTP → 照【二】填地址、端口、用户、密码");
-            sb.AppendLine("▸ Surge / Loon / Quantumult X：把【三】里对应那一行加到配置里");
-            sb.AppendLine("▸ sing-box / NekoBox / Hiddify：手动加 HTTP 节点照【二】填，或把 sing-box 那段加进 outbounds");
-            sb.AppendLine("▸ 面板 / 指纹浏览器：代理类型选 HTTP，粘贴「地址:端口:用户名:密码」那一行");
-            sb.AppendLine("▸ Firefox 单独走：设置 → 网络设置 → 手动代理 → HTTP 代理填服务器和端口，勾「也将此代理用于 HTTPS」，弹窗填用户名和 x");
-            sb.AppendLine("▸ VPS 中继（Xray）：把 Xray 那段加进 outbounds，再加一条 routing 规则指向它");
+            sb.AppendLine("[4. Client Import Guide]");
+            sb.AppendLine("* FlClash / Clash Verge Rev / Mihomo Party: Import the .yaml file in the same folder, select it in proxy group UR-Residential, and enable System Proxy or TUN (tls must be false)");
+            sb.AppendLine("* v2rayN / v2rayNG: Copy the 'v2rayN / v2rayNG Link' -> Import from clipboard; or manually add an HTTP server using [2]");
+            sb.AppendLine("* Shadowrocket: Tap + -> Type HTTP -> Fill server, port, username, and password from [2]");
+            sb.AppendLine("* Surge / Loon / Quantumult X: Add the matching line from [3] to your config");
+            sb.AppendLine("* sing-box / NekoBox / Hiddify: Add an HTTP outbound manually using [2], or add the sing-box JSON block to outbounds");
+            sb.AppendLine("* Panels / Antidetect Browsers: Choose HTTP proxy type and paste the 'host:port:user:pass' line");
+            sb.AppendLine("* Firefox only: Settings -> Network Settings -> Manual proxy -> Fill HTTP Proxy server & port, check 'Also use this proxy for HTTPS', enter username and x when prompted");
+            sb.AppendLine("* VPS Relay (Xray): Add the Xray JSON block to outbounds and add a routing rule pointing to it");
             sb.AppendLine();
-            sb.AppendLine("【五、连上之后检查】");
-            sb.AppendLine("  https://api.ipify.org 显示 " + p.Ip + " 就对了；https://browserleaks.com/ip 看 WebRTC 有没有漏真实 IP");
+            sb.AppendLine("[5. Post-Connection Verification]");
+            sb.AppendLine("  https://api.ipify.org should display " + p.Ip + "; check https://browserleaks.com/ip for WebRTC IP leaks");
             sb.AppendLine();
-            sb.AppendLine("【六、维护】");
-            sb.AppendLine("来源        : " + p.Source);
-            sb.AppendLine("提供商ID    : " + p.ProviderId);
+            sb.AppendLine("[6. Maintenance]");
+            sb.AppendLine("Source      : " + p.Source);
+            sb.AppendLine("Provider ID : " + p.ProviderId);
             sb.AppendLine("client_id   : " + p.ClientId);
-            sb.AppendLine("  - 别删这个代理（ur.io 代理页里显示为 resident proxy，右边的 × 就是删除）");
-            sb.AppendLine("  - 30 天不用会被服务端永久作废：每月至少在「我的代理」里点一次检测");
-            sb.AppendLine("  - 出口变了 / 代理没了：「我的代理」里用上面的提供商ID 重新固定；重新固定后 token 会变");
-            sb.AppendLine("  - IP 不是独占的：同一户家宽别的 UR 用户也可能在用，重要操作前先看一眼风险分");
-            sb.AppendLine("  - token 就是钥匙：别发群、别截图外传");
+            sb.AppendLine("  - Do not delete this proxy (shown as 'resident proxy' on ur.io; the x button deletes it)");
+            sb.AppendLine("  - Proxies idle for 30 days are permanently deactivated: run 'Check Exit' in 'My Proxies' at least once a month");
+            sb.AppendLine("  - If the exit IP changes or the proxy is gone: re-pin using the Provider ID above in 'My Proxies' (the token will change)");
+            sb.AppendLine("  - Exit IPs are not exclusive: other URnetwork users may share the same residential provider; check risk score before sensitive actions");
+            sb.AppendLine("  - Keep your token private: do not share it publicly or in screenshots");
             return sb.ToString();
         }
 
@@ -453,7 +453,7 @@ namespace URGacha
             return s + new string(' ', Math.Max(1, w - len));
         }
 
-        // 合格后写文件：明细 txt + 单个 yaml + 汇总 yaml + v2rayN
+        // Write files on match: detailed txt + single yaml + combined active yaml + v2rayN list
         public static string SaveFiles(ProxyItem p, IEnumerable<ProxyItem> allActive, string outDir)
         {
             Directory.CreateDirectory(outDir);
@@ -463,8 +463,8 @@ namespace URGacha
             Paths.WriteUtf8(txt, FullText(p).Replace("\r\n", "\n").Replace("\n", "\r\n"), true);
             Paths.WriteUtf8(Path.Combine(outDir, baseName + ".yaml"), Yaml(new[] { p }), false);
             var act = allActive.ToList();
-            Paths.WriteUtf8(Path.Combine(outDir, "UR_FlClash_全部可用.yaml"), Yaml(act), false);
-            Paths.WriteUtf8(Path.Combine(outDir, "UR_v2rayN_全部可用.txt"),
+            Paths.WriteUtf8(Path.Combine(outDir, "UR_FlClash_AllActive.yaml"), Yaml(act), false);
+            Paths.WriteUtf8(Path.Combine(outDir, "UR_v2rayN_AllActive.txt"),
                 string.Join("\r\n", act.Select(x => "http://" + x.Token + "@" + x.Host + ":" + x.Port + "#" + SafeName(x))) + "\r\n", false);
             return txt;
         }
@@ -474,10 +474,10 @@ namespace URGacha
             try
             {
                 Directory.CreateDirectory(outDir);
-                string f = Path.Combine(outDir, "筛选记录.csv");
+                string f = Path.Combine(outDir, "screening_log.csv");
                 bool exists = File.Exists(f);
                 var sb = new StringBuilder();
-                if (!exists) sb.Append("时间,编号,来源,client_id,端点,出口IP,延迟ms,运营商,位置,结论,原因\r\n");
+                if (!exists) sb.Append("Time,Tag,Source,client_id,Endpoint,ExitIP,LatencyMs,ISP,Location,Verdict,Reason\r\n");
                 sb.Append(string.Join(",", new[] {
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), p.Tag, p.Source, p.ClientId, p.Host + ":" + p.Port, p.Ip,
                     p.LatencyMs > 0 ? p.LatencyMs.ToString() : "", p.Isp, p.Geo, verdict, reason }.Select(Csv)) + "\r\n");
