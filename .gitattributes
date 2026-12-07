@@ -1,0 +1,7 @@
+# 所有文件按原始字节保存，不做换行 / 编码转换
+# （.ps1 是带 BOM 的 UTF-8，Windows PowerShell 5.1 依赖 BOM 识别中文）
+* -text
+*.woff2 binary
+*.png binary
+*.ico binary
+*.exe binary
