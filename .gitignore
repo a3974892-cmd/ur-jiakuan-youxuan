@@ -1,0 +1,17 @@
+# ---- 含 token / 账号信息，绝对不要上传 ----
+UR家宽优选结果/
+UR抽卡结果/
+UR_*.txt
+UR_*.yaml
+*.csv
+
+# ---- 编译产物：exe 放到 GitHub Releases，不进仓库 ----
+*.exe
+
+# ---- 内部交接文档 ----
+HANDOFF.md
+
+# ---- 系统 / 临时文件 ----
+Thumbs.db
+desktop.ini
+*.tmp
